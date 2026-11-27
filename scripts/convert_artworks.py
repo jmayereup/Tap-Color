@@ -1033,7 +1033,7 @@ def main():
             add("thanksgiving")
         if key.startswith("holidays_") or key.startswith("holiday_"):
             add("holidays")
-        if key.startswith("loi_krathong_") or key.startswith("thai_"):
+        if key.startswith("loi_krathong_") or key.startswith("thai_") or key.startswith("anime_thai_"):
             add("thai")
         if key.startswith("dia_de_los_muertos_"):
             add("dia-de-los-muertos")
