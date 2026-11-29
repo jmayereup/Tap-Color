@@ -793,6 +793,9 @@ class TapColorApp {
   async init() {
     this.isInitialized = false;
     this.galleryPopulated = false;
+    this._controllerReady = new Promise((resolve) => {
+      this._resolveControllerReady = resolve;
+    });
     try {
       initInAppBrowserBanner({
         onVisibilityChange: () => {
@@ -849,13 +852,21 @@ class TapColorApp {
         this.controller = new FallbackJsController(this.canvas, this.currentArtworkId);
       }
 
-      if (initialTarget && initialTarget.savedRecord) {
-        this.loadSavedArtwork(initialTarget.savedRecord);
-      } else {
-        await this.selectArtwork(this.currentArtworkId, initialTarget ? initialTarget.variantId : null);
+      const userSelectedEarly = this.loadGeneration > 0;
+      if (this._resolveControllerReady) {
+        this._resolveControllerReady();
+        this._resolveControllerReady = null;
       }
 
-      if (initialTarget && initialTarget.openDirectly) {
+      if (!userSelectedEarly) {
+        if (initialTarget && initialTarget.savedRecord) {
+          await this.loadSavedArtwork(initialTarget.savedRecord);
+        } else {
+          await this.selectArtwork(this.currentArtworkId, initialTarget ? initialTarget.variantId : null);
+        }
+      }
+
+      if (!userSelectedEarly && initialTarget && initialTarget.openDirectly) {
         const modalGallery = document.getElementById('modal-gallery');
         if (modalGallery) modalGallery.classList.add('hidden');
         this.isInitialized = true;
@@ -868,7 +879,11 @@ class TapColorApp {
       this.refreshPaletteUI();
       this.startRenderLoop();
     } finally {
-      document.documentElement.classList.remove('has-art-param');
+      if (this._resolveControllerReady) {
+        this._resolveControllerReady();
+        this._resolveControllerReady = null;
+      }
+      document.documentElement.classList.remove('is-initial-loading');
     }
   }
 
@@ -3168,55 +3183,81 @@ class TapColorApp {
     return card;
   }
 
-  loadSavedArtwork(record, options = {}) {
+  showLoadingOverlay() {
+    this._loadingOverlayCount = (this._loadingOverlayCount || 0) + 1;
+    document.getElementById('loading-overlay')?.classList.add('visible');
+  }
+
+  hideLoadingOverlay() {
+    this._loadingOverlayCount = Math.max(0, (this._loadingOverlayCount || 0) - 1);
+    if (this._loadingOverlayCount === 0) {
+      document.getElementById('loading-overlay')?.classList.remove('visible');
+    }
+  }
+
+  async loadSavedArtwork(record, options = {}) {
     const artwork = record && record.artworkData;
-    if (!artwork) return Promise.resolve();
+    if (!artwork) return;
 
-    this.loadGeneration++;
-    if (this.victoryTimeout) {
-      clearTimeout(this.victoryTimeout);
-      this.victoryTimeout = null;
-    }
-    if (!options.preserveCustomImage) {
-      this.lastCustomImage = null;
-    }
-
-    this.currentArtworkId = record.parentArtworkId || artwork.id;
-    this.activeImportedRecord = record;
-    this.highlightMatching = false;
-    const btnHint = document.getElementById('btn-hint');
-    if (btnHint) btnHint.classList.remove('active');
-
-    // Find meta if it's a catalog artwork
-    let meta = this.artworksMeta.find(a => a.id === this.currentArtworkId);
-    let targetVariant = null;
-    if (meta && meta.variants && record.variantId) {
-      targetVariant = meta.variants.find(v => v.id === record.variantId) || meta.variants[0];
-      meta.selectedVariantId = targetVariant.id;
-    }
-    this.currentArtworkMeta = meta || null;
-    this.currentArtworkVariant = targetVariant || null;
-
-    // Load artwork into controller
-    if (this.controller && this.controller.load_artwork_json) {
-      const ok = this.controller.load_artwork_json(JSON.stringify(artwork));
-      if (!ok) {
-        console.warn('Failed to parse saved artwork JSON into controller');
+    const gen = ++this.loadGeneration;
+    let showedOverlay = false;
+    try {
+      if (!this.controller && this._controllerReady) {
+        this.showLoadingOverlay();
+        showedOverlay = true;
+        await this._controllerReady;
+        if (gen !== this.loadGeneration) return;
       }
-    } else if (this.controller) {
-      this.controller.artwork = artwork;
-      this.controller.fit_to_screen();
-    }
-    const lineArtPromise = this.syncLineArtOverlay(artwork);
 
-    this.startTime = Date.now();
-    this.totalTaps = 0;
-    this.successfulTaps = 0;
-    this.updateArtworkUI();
-    this.refreshPaletteUI();
-    this.updateResolutionBarUI();
-    this.persistCurrentArtworkState();
-    return lineArtPromise;
+      if (this.victoryTimeout) {
+        clearTimeout(this.victoryTimeout);
+        this.victoryTimeout = null;
+      }
+      if (!options.preserveCustomImage) {
+        this.lastCustomImage = null;
+      }
+
+      this.currentArtworkId = record.parentArtworkId || artwork.id;
+      this.activeImportedRecord = record;
+      this.highlightMatching = false;
+      const btnHint = document.getElementById('btn-hint');
+      if (btnHint) btnHint.classList.remove('active');
+
+      // Find meta if it's a catalog artwork
+      let meta = this.artworksMeta.find(a => a.id === this.currentArtworkId);
+      let targetVariant = null;
+      if (meta && meta.variants && record.variantId) {
+        targetVariant = meta.variants.find(v => v.id === record.variantId) || meta.variants[0];
+        meta.selectedVariantId = targetVariant.id;
+      }
+      this.currentArtworkMeta = meta || null;
+      this.currentArtworkVariant = targetVariant || null;
+
+      // Load artwork into controller
+      if (this.controller && this.controller.load_artwork_json) {
+        const ok = this.controller.load_artwork_json(JSON.stringify(artwork));
+        if (!ok) {
+          console.warn('Failed to parse saved artwork JSON into controller');
+        }
+      } else if (this.controller) {
+        this.controller.artwork = artwork;
+        this.controller.fit_to_screen();
+      }
+      const lineArtPromise = this.syncLineArtOverlay(artwork);
+
+      this.startTime = Date.now();
+      this.totalTaps = 0;
+      this.successfulTaps = 0;
+      this.updateArtworkUI();
+      this.refreshPaletteUI();
+      this.updateResolutionBarUI();
+      this.persistCurrentArtworkState();
+      return await lineArtPromise;
+    } finally {
+      if (showedOverlay) {
+        this.hideLoadingOverlay();
+      }
+    }
   }
 
   loadImportedArtwork(record) {
@@ -3807,100 +3848,114 @@ class TapColorApp {
 
   async selectArtwork(id, variantId = null) {
     const gen = ++this.loadGeneration;
-    await this.flushAutosave();
-    if (gen !== this.loadGeneration) return;
+    let showedOverlay = false;
+    try {
+      if (!this.controller && this._controllerReady) {
+        this.showLoadingOverlay();
+        showedOverlay = true;
+        await this._controllerReady;
+        if (gen !== this.loadGeneration) return;
+      }
 
-    if (this.victoryTimeout) {
-      clearTimeout(this.victoryTimeout);
-      this.victoryTimeout = null;
-    }
+      await this.flushAutosave();
+      if (gen !== this.loadGeneration) return;
 
-    this.currentArtworkId = id;
-    this.activeImportedRecord = null;
-    this.highlightMatching = false;
-    const btnHint = document.getElementById('btn-hint');
-    if (btnHint) btnHint.classList.remove('active');
+      if (this.victoryTimeout) {
+        clearTimeout(this.victoryTimeout);
+        this.victoryTimeout = null;
+      }
 
-    // Find meta
-    let meta = this.artworksMeta.find(a => a.id === id);
-    let targetVariant = null;
+      this.currentArtworkId = id;
+      this.activeImportedRecord = null;
+      this.highlightMatching = false;
+      const btnHint = document.getElementById('btn-hint');
+      if (btnHint) btnHint.classList.remove('active');
 
-    if (!meta) {
-      for (const m of this.artworksMeta) {
-        if (m.variants) {
-          const v = m.variants.find(varItem => varItem.id === id);
-          if (v) {
-            meta = m;
-            targetVariant = v;
-            break;
+      // Find meta
+      let meta = this.artworksMeta.find(a => a.id === id);
+      let targetVariant = null;
+
+      if (!meta) {
+        for (const m of this.artworksMeta) {
+          if (m.variants) {
+            const v = m.variants.find(varItem => varItem.id === id);
+            if (v) {
+              meta = m;
+              targetVariant = v;
+              break;
+            }
           }
         }
       }
-    }
 
-    if (meta && meta.variants && meta.variants.length > 0) {
-      if (variantId) {
-        targetVariant = meta.variants.find(v => v.id === variantId) || meta.variants[0];
-      } else if (!targetVariant) {
-        targetVariant = meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0];
-      }
-      meta.selectedVariantId = targetVariant.id;
-    }
-
-    this.currentArtworkMeta = meta;
-    this.currentArtworkVariant = targetVariant;
-
-    // Check if there is an autosaved in-progress session for this artwork variant in storage!
-    const targetId = targetVariant ? targetVariant.id : (variantId || id);
-    try {
-      const savedRecord = await storage.getArtworkById(targetId);
-      if (gen !== this.loadGeneration) return;
-      if (savedRecord && savedRecord.artworkData && (savedRecord.filledCount || 0) > 0) {
-        this.loadSavedArtwork(savedRecord);
-        return;
-      }
-    } catch (e) {
-      console.warn('Could not check saved record in storage:', e);
-    }
-
-    const jsonPath = targetVariant ? targetVariant.jsonFile : (meta ? meta.jsonFile : null);
-
-    if (jsonPath) {
-      try {
-        const res = await fetch(jsonPath);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const rawArtworkData = await res.json();
-        if (gen !== this.loadGeneration) return;
-        const artworkData = this.expandCompactArtwork(rawArtworkData);
-        if (this.controller && this.controller.load_artwork_json) {
-          this.controller.load_artwork_json(JSON.stringify(artworkData));
-        } else if (this.controller) {
-          this.controller.artwork = artworkData;
-          this.controller.fit_to_screen();
+      if (meta && meta.variants && meta.variants.length > 0) {
+        if (variantId) {
+          targetVariant = meta.variants.find(v => v.id === variantId) || meta.variants[0];
+        } else if (!targetVariant) {
+          targetVariant = meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0];
         }
-        this.syncLineArtOverlay(artworkData);
-      } catch (err) {
+        meta.selectedVariantId = targetVariant.id;
+      }
+
+      this.currentArtworkMeta = meta;
+      this.currentArtworkVariant = targetVariant;
+
+      // Check if there is an autosaved in-progress session for this artwork variant in storage!
+      const targetId = targetVariant ? targetVariant.id : (variantId || id);
+      try {
+        const savedRecord = await storage.getArtworkById(targetId);
         if (gen !== this.loadGeneration) return;
-        console.error('Failed to load artwork JSON from ' + jsonPath, err);
+        if (savedRecord && savedRecord.artworkData && (savedRecord.filledCount || 0) > 0) {
+          await this.loadSavedArtwork(savedRecord);
+          return;
+        }
+      } catch (e) {
+        console.warn('Could not check saved record in storage:', e);
+      }
+
+      const jsonPath = targetVariant ? targetVariant.jsonFile : (meta ? meta.jsonFile : null);
+
+      if (jsonPath) {
+        try {
+          const res = await fetch(jsonPath);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const rawArtworkData = await res.json();
+          if (gen !== this.loadGeneration) return;
+          const artworkData = this.expandCompactArtwork(rawArtworkData);
+          if (this.controller && this.controller.load_artwork_json) {
+            this.controller.load_artwork_json(JSON.stringify(artworkData));
+          } else if (this.controller) {
+            this.controller.artwork = artworkData;
+            this.controller.fit_to_screen();
+          }
+          this.syncLineArtOverlay(artworkData);
+        } catch (err) {
+          if (gen !== this.loadGeneration) return;
+          console.error('Failed to load artwork JSON from ' + jsonPath, err);
+          if (this.controller) {
+            this.controller.load_artwork(id);
+          }
+          this.syncLineArtOverlay(null);
+        }
+      } else {
         if (this.controller) {
           this.controller.load_artwork(id);
         }
         this.syncLineArtOverlay(null);
       }
-    } else {
-      if (this.controller) {
-        this.controller.load_artwork(id);
-      }
-      this.syncLineArtOverlay(null);
-    }
 
-    this.startTime = Date.now();
-    this.totalTaps = 0;
-    this.successfulTaps = 0;
-    this.updateArtworkUI();
-    this.refreshPaletteUI();
-    this.updateResolutionBarUI();
-    this.persistCurrentArtworkState();
+      this.startTime = Date.now();
+      this.totalTaps = 0;
+      this.successfulTaps = 0;
+      this.updateArtworkUI();
+      this.refreshPaletteUI();
+      this.updateResolutionBarUI();
+      this.persistCurrentArtworkState();
+    } finally {
+      if (showedOverlay) {
+        this.hideLoadingOverlay();
+      }
+    }
   }
 
   expandCompactArtwork(data) {

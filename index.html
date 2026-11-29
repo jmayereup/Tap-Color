@@ -17,8 +17,17 @@
   <script>
     try {
       const params = new URLSearchParams(window.location.search);
-      if ((params.get('art') || params.get('artwork') || '').trim()) {
-        document.documentElement.classList.add('has-art-param');
+      const hasArtParam = !!(params.get('art') || params.get('artwork') || '').trim();
+      let hasLastArtwork = false;
+      try {
+        const raw = localStorage.getItem('tap_color_last_artwork');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          hasLastArtwork = !!(parsed && (parsed.savedRecordId || parsed.id));
+        }
+      } catch (e) {}
+      if (hasArtParam || hasLastArtwork) {
+        document.documentElement.classList.add('is-initial-loading');
       }
     } catch (e) {}
   </script>

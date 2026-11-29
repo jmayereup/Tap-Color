@@ -103,13 +103,15 @@ for (let y = 0; y < H; y++) {
     const ch = chromaArr[i];
     const localMean = getLocalMeanLum(x, y, localMeanRad);
 
-    // 1) Solid dark ink (thick black/dark-brown outlines, eyes, nose)
-    // 2) Thin dark ridge (anti-aliased thin lines & veins that are sharply darker than surroundings)
-    // Flat dark-colored regions (dark teal hills, brown hooves, dark ears) have localMean - lv ≈ 0 so they stay clean!
-    const isSolidDarkInk = lv < 58 && ch < 45;
+    // 1) True near-black solid ink (always ink, even in solid pupils or thick lines)
+    // 2) Medium-dark outline ink (charcoal/dark-brown outlines that are darker than surrounding fills)
+    // 3) Thin dark ridge (anti-aliased thin lines & veins sharply darker than surroundings)
+    // Flat dark-colored fills (dark brown hair/shadows, dark teal hills, hooves) have localMean - lv ≈ 0 so they stay paintable!
+    const isSolidDarkInk = lv < 26 && ch < 18;
+    const isDarkOutline = lv < 58 && ch < 45 && (localMean - lv) > 16;
     const isThinDarkRidge = lv < 112 && ch < 72 && (localMean - lv) > 28;
 
-    if (isSolidDarkInk || isThinDarkRidge) {
+    if (isSolidDarkInk || isDarkOutline || isThinDarkRidge) {
       coreInk[i] = 1;
       if (isSolidDarkInk) {
         const o = i * 4;
@@ -125,6 +127,7 @@ for (let y = 0; y < H; y++) {
 const avgInkR = inkCount > 0 ? Math.round(inkR / inkCount) : 28;
 const avgInkG = inkCount > 0 ? Math.round(inkG / inkCount) : 24;
 const avgInkB = inkCount > 0 ? Math.round(inkB / inkCount) : 22;
+const avgInkLum = 0.299 * avgInkR + 0.587 * avgInkG + 0.114 * avgInkB;
 
 // Build smooth anti-aliased line-art overlay RGBA buffer
 const linesRgba = new Uint8ClampedArray(N * 4);
@@ -144,26 +147,50 @@ for (let y = 0; y < H; y++) {
       continue;
     }
 
-    // Check 8-neighbors for anti-aliased edge pixels touching core ink
+    // Check 8-neighbors for anti-aliased edge pixels touching core ink, and sample
+    // the fill luminance strictly away from the ink (x - dx, y - dy) so dark fills
+    // like brown hair or navy uniforms are never thickened into solid black halos.
     let touchesInk = false;
-    for (let dy = -1; dy <= 1 && !touchesInk; dy++) {
+    let awayLumSum = 0;
+    let awayCount = 0;
+    let nonInkLumSum = 0;
+    let nonInkCount = 0;
+    for (let dy = -1; dy <= 1; dy++) {
       const ny = y + dy;
       if (ny < 0 || ny >= H) continue;
       for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
         const nx = x + dx;
         if (nx < 0 || nx >= W) continue;
-        if (coreInk[ny * W + nx]) {
+        const ni = ny * W + nx;
+        if (coreInk[ni]) {
           touchesInk = true;
-          break;
+          const ax = x - dx;
+          const ay = y - dy;
+          if (ax >= 0 && ax < W && ay >= 0 && ay < H) {
+            const ai = ay * W + ax;
+            if (!coreInk[ai]) {
+              awayLumSum += lum[ai];
+              awayCount++;
+            }
+          }
+        } else {
+          nonInkLumSum += lum[ni];
+          nonInkCount++;
         }
       }
     }
 
     if (touchesInk) {
       isInkOrHalo[i] = 1;
-      if (lum[i] < 195) {
-        // Smooth anti-aliased alpha proportional to darkness
-        const alpha = Math.max(0, Math.min(255, Math.round(((195 - lum[i]) / 120) * 240)));
+      const sideLum = awayCount > 0
+        ? (awayLumSum / awayCount)
+        : (nonInkCount > 0 ? (nonInkLumSum / nonInkCount) : lum[i]);
+      const drop = sideLum - lum[i];
+      if (lum[i] < 195 && drop > 6) {
+        // Contrast-relative anti-aliased alpha: crisp on white, zero thickening on dark fills
+        const denom = Math.max(24, sideLum - avgInkLum);
+        const alpha = Math.max(0, Math.min(255, Math.round((drop / denom) * 255)));
         linesRgba[o] = avgInkR;
         linesRgba[o + 1] = avgInkG;
         linesRgba[o + 2] = avgInkB;
@@ -311,6 +338,314 @@ for (let i = 0; i < N; i++) {
   }
 
   compPixels.set(cid, pixList);
+}
+
+// --- Step 3.5: CIELAB Tone-Zone Splitting for Large, High-Variance Regions ---
+// When unmasking original artwork (colorArtUrl), region boundaries do not require ink lines.
+// Split large regions with smooth gradients or shading (e.g. sky+halo+clouds, shaded faces/cloaks)
+// into organic CIELAB tone zones while leaving flat-vector regions completely untouched.
+if (colorArtUrl) {
+  const SPLIT_MIN_PIXELS = Math.round(1200 * scaleFactor * scaleFactor);
+  const SPLIT_MIN_LAB_STD = 10.5;
+  const BLUR_RAD = Math.max(3, Math.round(5 * scaleFactor));
+  const initialCids = Array.from(compPixels.keys());
+
+  for (const cid of initialCids) {
+    const pix = compPixels.get(cid);
+    if (!pix || pix.length < SPLIT_MIN_PIXELS) continue;
+
+    // Bounding box of this component
+    let minX = W, minY = H, maxX = 0, maxY = 0;
+    for (let k = 0; k < pix.length; k++) {
+      const p = pix[k];
+      const px = p % W;
+      const py = (p - px) / W;
+      if (px < minX) minX = px;
+      if (px > maxX) maxX = px;
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    const bSize = bw * bh;
+
+    // Build local mask and RGB buffers for masked separable box blur (2 passes)
+    const localMask = new Uint8Array(bSize);
+    let curR = new Float32Array(bSize);
+    let curG = new Float32Array(bSize);
+    let curB = new Float32Array(bSize);
+    let tmpR = new Float32Array(bSize);
+    let tmpG = new Float32Array(bSize);
+    let tmpB = new Float32Array(bSize);
+
+    for (let k = 0; k < pix.length; k++) {
+      const p = pix[k];
+      const lx = (p % W) - minX;
+      const ly = ((p - (p % W)) / W) - minY;
+      const li = ly * bw + lx;
+      const o = p * 4;
+      localMask[li] = 1;
+      curR[li] = data[o];
+      curG[li] = data[o + 1];
+      curB[li] = data[o + 2];
+    }
+
+    for (let pass = 0; pass < 2; pass++) {
+      // Horizontal masked box blur using prefix sums per row
+      const pR = new Float32Array(bw + 1);
+      const pG = new Float32Array(bw + 1);
+      const pB = new Float32Array(bw + 1);
+      const pC = new Int32Array(bw + 1);
+      for (let y = 0; y < bh; y++) {
+        const row = y * bw;
+        pR[0] = 0; pG[0] = 0; pB[0] = 0; pC[0] = 0;
+        for (let x = 0; x < bw; x++) {
+          const li = row + x;
+          if (localMask[li]) {
+            pR[x + 1] = pR[x] + curR[li];
+            pG[x + 1] = pG[x] + curG[li];
+            pB[x + 1] = pB[x] + curB[li];
+            pC[x + 1] = pC[x] + 1;
+          } else {
+            pR[x + 1] = pR[x];
+            pG[x + 1] = pG[x];
+            pB[x + 1] = pB[x];
+            pC[x + 1] = pC[x];
+          }
+        }
+        for (let x = 0; x < bw; x++) {
+          const li = row + x;
+          if (!localMask[li]) continue;
+          const x0 = Math.max(0, x - BLUR_RAD);
+          const x1 = Math.min(bw - 1, x + BLUR_RAD) + 1;
+          const cnt = pC[x1] - pC[x0];
+          tmpR[li] = (pR[x1] - pR[x0]) / cnt;
+          tmpG[li] = (pG[x1] - pG[x0]) / cnt;
+          tmpB[li] = (pB[x1] - pB[x0]) / cnt;
+        }
+      }
+
+      // Vertical masked box blur using prefix sums per column
+      const cR = new Float32Array(bh + 1);
+      const cG = new Float32Array(bh + 1);
+      const cB = new Float32Array(bh + 1);
+      const cC = new Int32Array(bh + 1);
+      for (let x = 0; x < bw; x++) {
+        cR[0] = 0; cG[0] = 0; cB[0] = 0; cC[0] = 0;
+        for (let y = 0; y < bh; y++) {
+          const li = y * bw + x;
+          if (localMask[li]) {
+            cR[y + 1] = cR[y] + tmpR[li];
+            cG[y + 1] = cG[y] + tmpG[li];
+            cB[y + 1] = cB[y] + tmpB[li];
+            cC[y + 1] = cC[y] + 1;
+          } else {
+            cR[y + 1] = cR[y];
+            cG[y + 1] = cG[y];
+            cB[y + 1] = cB[y];
+            cC[y + 1] = cC[y];
+          }
+        }
+        for (let y = 0; y < bh; y++) {
+          const li = y * bw + x;
+          if (!localMask[li]) continue;
+          const y0 = Math.max(0, y - BLUR_RAD);
+          const y1 = Math.min(bh - 1, y + BLUR_RAD) + 1;
+          const cnt = cC[y1] - cC[y0];
+          curR[li] = (cR[y1] - cR[y0]) / cnt;
+          curG[li] = (cG[y1] - cG[y0]) / cnt;
+          curB[li] = (cB[y1] - cB[y0]) / cnt;
+        }
+      }
+    }
+
+    // Convert masked-blurred pixels to CIELAB and measure internal color spread
+    const nPix = pix.length;
+    const pixL = new Float32Array(nPix);
+    const pixA = new Float32Array(nPix);
+    const pixB = new Float32Array(nPix);
+    let meanL = 0, meanA = 0, meanB = 0;
+    for (let k = 0; k < nPix; k++) {
+      const p = pix[k];
+      const lx = (p % W) - minX;
+      const ly = ((p - (p % W)) / W) - minY;
+      const li = ly * bw + lx;
+      const lab = rgbToLab(curR[li], curG[li], curB[li]);
+      pixL[k] = lab[0];
+      pixA[k] = lab[1];
+      pixB[k] = lab[2];
+      meanL += lab[0];
+      meanA += lab[1];
+      meanB += lab[2];
+    }
+    meanL /= nPix; meanA /= nPix; meanB /= nPix;
+
+    let sumSq = 0;
+    for (let k = 0; k < nPix; k++) {
+      const dl = pixL[k] - meanL;
+      const da = pixA[k] - meanA;
+      const db = pixB[k] - meanB;
+      sumSq += dl * dl + da * da + db * db;
+    }
+    const labStd = Math.sqrt(sumSq / nPix);
+    if (labStd < SPLIT_MIN_LAB_STD) continue;
+
+    // Choose number of tone zones based on both color spread and region area
+    const kBySpread = Math.round(labStd / 7.5);
+    const kByArea = Math.min(7, Math.max(2, Math.floor(Math.sqrt(nPix / (1800 * scaleFactor * scaleFactor))) + 1));
+    const K = Math.max(2, Math.min(7, Math.min(kBySpread, kByArea)));
+
+    // Deterministic farthest-point initialization on a strided sample
+    const sampleStep = Math.max(1, Math.floor(nPix / 2000));
+    const cL = new Float32Array(K);
+    const cA = new Float32Array(K);
+    const cB = new Float32Array(K);
+
+    // First centroid: sample farthest from region mean
+    let bestIdx = 0, bestD = -1;
+    for (let k = 0; k < nPix; k += sampleStep) {
+      const dl = pixL[k] - meanL, da = pixA[k] - meanA, db = pixB[k] - meanB;
+      const d = dl * dl + da * da + db * db;
+      if (d > bestD) { bestD = d; bestIdx = k; }
+    }
+    cL[0] = pixL[bestIdx]; cA[0] = pixA[bestIdx]; cB[0] = pixB[bestIdx];
+
+    for (let c = 1; c < K; c++) {
+      let farIdx = 0, farDist = -1;
+      for (let k = 0; k < nPix; k += sampleStep) {
+        let minDist = Infinity;
+        for (let j = 0; j < c; j++) {
+          const dl = pixL[k] - cL[j], da = pixA[k] - cA[j], db = pixB[k] - cB[j];
+          const d = dl * dl + da * da + db * db;
+          if (d < minDist) minDist = d;
+        }
+        if (minDist > farDist) { farDist = minDist; farIdx = k; }
+      }
+      cL[c] = pixL[farIdx]; cA[c] = pixA[farIdx]; cB[c] = pixB[farIdx];
+    }
+
+    // Lloyd's K-means in CIELAB (10 iterations)
+    const assign = new Uint8Array(nPix);
+    const sL = new Float64Array(K);
+    const sA = new Float64Array(K);
+    const sB = new Float64Array(K);
+    const sCnt = new Int32Array(K);
+
+    for (let iter = 0; iter < 10; iter++) {
+      sL.fill(0); sA.fill(0); sB.fill(0); sCnt.fill(0);
+      for (let k = 0; k < nPix; k++) {
+        const l = pixL[k], a = pixA[k], b = pixB[k];
+        let bestC = 0, minD = Infinity;
+        for (let c = 0; c < K; c++) {
+          const dl = l - cL[c], da = a - cA[c], db = b - cB[c];
+          const d = dl * dl + da * da + db * db;
+          if (d < minD) { minD = d; bestC = c; }
+        }
+        assign[k] = bestC;
+        sL[bestC] += l; sA[bestC] += a; sB[bestC] += b; sCnt[bestC]++;
+      }
+      for (let c = 0; c < K; c++) {
+        if (sCnt[c] > 0) {
+          cL[c] = sL[c] / sCnt[c];
+          cA[c] = sA[c] / sCnt[c];
+          cB[c] = sB[c] / sCnt[c];
+        }
+      }
+    }
+
+    // Place cluster IDs (1..K) into local grid and apply 1 pass of 3x3 majority smoothing
+    const localCluster = new Uint8Array(bSize);
+    for (let k = 0; k < nPix; k++) {
+      const p = pix[k];
+      const lx = (p % W) - minX;
+      const ly = ((p - (p % W)) / W) - minY;
+      localCluster[ly * bw + lx] = assign[k] + 1;
+    }
+    const smoothedCluster = new Uint8Array(localCluster);
+    const votes = new Int32Array(K + 1);
+    for (let k = 0; k < nPix; k++) {
+      const p = pix[k];
+      const lx = (p % W) - minX;
+      const ly = ((p - (p % W)) / W) - minY;
+      const li = ly * bw + lx;
+      votes.fill(0);
+      let bestC = localCluster[li], bestV = 0;
+      const y0 = Math.max(0, ly - 1), y1 = Math.min(bh - 1, ly + 1);
+      const x0 = Math.max(0, lx - 1), x1 = Math.min(bw - 1, lx + 1);
+      for (let ny = y0; ny <= y1; ny++) {
+        const nrow = ny * bw;
+        for (let nx = x0; nx <= x1; nx++) {
+          const c = localCluster[nrow + nx];
+          if (c > 0) {
+            const v = ++votes[c];
+            if (v > bestV) { bestV = v; bestC = c; }
+          }
+        }
+      }
+      smoothedCluster[li] = bestC;
+    }
+
+    // Extract 4-connected sub-components within this parent component
+    const localVisited = new Uint8Array(bSize);
+    const subComps = [];
+    for (let k = 0; k < nPix; k++) {
+      const p = pix[k];
+      const lx = (p % W) - minX;
+      const ly = ((p - (p % W)) / W) - minY;
+      const li = ly * bw + lx;
+      if (localVisited[li]) continue;
+      const targetC = smoothedCluster[li];
+      const subPix = [];
+      qHead = 0; qTail = 0;
+      localVisited[li] = 1;
+      queue[qTail++] = li;
+
+      while (qHead < qTail) {
+        const curLi = queue[qHead++];
+        const clx = curLi % bw;
+        const cly = (curLi - clx) / bw;
+        subPix.push((cly + minY) * W + (clx + minX));
+
+        if (clx > 0) {
+          const nb = curLi - 1;
+          if (!localVisited[nb] && smoothedCluster[nb] === targetC) {
+            localVisited[nb] = 1; queue[qTail++] = nb;
+          }
+        }
+        if (clx < bw - 1) {
+          const nb = curLi + 1;
+          if (!localVisited[nb] && smoothedCluster[nb] === targetC) {
+            localVisited[nb] = 1; queue[qTail++] = nb;
+          }
+        }
+        if (cly > 0) {
+          const nb = curLi - bw;
+          if (!localVisited[nb] && smoothedCluster[nb] === targetC) {
+            localVisited[nb] = 1; queue[qTail++] = nb;
+          }
+        }
+        if (cly < bh - 1) {
+          const nb = curLi + bw;
+          if (!localVisited[nb] && smoothedCluster[nb] === targetC) {
+            localVisited[nb] = 1; queue[qTail++] = nb;
+          }
+        }
+      }
+      subComps.push(subPix);
+    }
+
+    // Replace parent component with sub-components if it actually split
+    if (subComps.length > 1) {
+      compPixels.delete(cid);
+      for (const subPix of subComps) {
+        const newCid = nextCompId++;
+        for (let k = 0; k < subPix.length; k++) {
+          seedMap[subPix[k]] = newCid;
+        }
+        compPixels.set(newCid, subPix);
+      }
+    }
+  }
 }
 
 // --- Step 4: Filter Tiny Noise (Two-Stage: Preserve Ink-Enclosed Regions & Eye Sparkles) ---

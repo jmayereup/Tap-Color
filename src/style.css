@@ -599,12 +599,13 @@ body {
   pointer-events: none;
 }
 
-/* Query-param initial loading state: prevent gallery flash before artwork loads */
-html.has-art-param #modal-gallery {
+/* Initial loading state: prevent gallery flash before artwork loads */
+html.is-initial-loading #modal-gallery {
   display: none;
 }
 
-html.has-art-param #loading-overlay {
+html.is-initial-loading #loading-overlay,
+#loading-overlay.visible {
   opacity: 1;
   pointer-events: auto;
 }
@@ -615,11 +616,11 @@ html.has-art-param #loading-overlay {
   pointer-events: none;
 }
 
-html:not(.has-art-param) #loading-overlay {
+html:not(.is-initial-loading) #loading-overlay:not(.visible) {
   display: none;
 }
 
-html:not(.has-art-param) progress.loading-spinner:indeterminate {
+html:not(.is-initial-loading) #loading-overlay:not(.visible) progress.loading-spinner:indeterminate {
   animation: none;
 }
 
