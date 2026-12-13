@@ -11,6 +11,15 @@ import { storage } from './storage.js';
 import { vectorizeImage, generateThumbnailBlob, kmeans, detectContentBounds } from './vectorizer.js';
 import { initInAppBrowserBanner } from './inAppBrowser.js';
 
+const GALLERY_PAGE_SIZE = 36;
+const ASSETS_CDN_BASE = (import.meta.env.VITE_ASSETS_CDN_URL || '').replace(/\/+$/, '');
+
+function resolveAssetUrl(relPath) {
+  if (!relPath || !ASSETS_CDN_BASE) return relPath;
+  if (/^(?:https?:|data:|blob:)/i.test(relPath)) return relPath;
+  return `${ASSETS_CDN_BASE}/${String(relPath).replace(/^\/+/, '')}`;
+}
+
 class SoundController {
   constructor() {
     this.ctx = null;
@@ -604,7 +613,7 @@ class TapColorApp {
 
   async loadManifestMeta() {
     try {
-      const res = await fetch('assets/converted/manifest.json');
+      const res = await fetch(resolveAssetUrl('assets/converted/manifest.json'));
       if (!res.ok) return;
       const entries = await res.json();
       if (!Array.isArray(entries) || entries.length === 0) return;
@@ -618,20 +627,23 @@ class TapColorApp {
           const defVar = entry.diamondVariants.find(v => v.id.endsWith('_120')) || entry.diamondVariants[0];
           const variants = entry.diamondVariants.map(v => ({
             ...v,
+            label: v.label || `${v.grid}×${v.grid}`,
+            jsonFile: v.jsonFile || `assets/converted/${v.id}.json`,
             name: v.grid === 80 ? 'Cozy Canvas' : (v.grid === 120 ? 'Standard Kit' : (v.grid === 160 ? 'Masterpiece Ultra' : v.resolution)),
           }));
+          const normalizedDefVar = variants.find(v => v.id === defVar.id) || variants[0];
           dynamicMeta.push({
             id: `${entry.key}_diamond`,
             title: entry.title,
             artist: entry.artist,
             category: 'diamond',
             tags: Array.isArray(entry.tags) ? entry.tags : [],
-            pieces: defVar.pieces,
+            pieces: normalizedDefVar.pieces,
             desc: entry.desc,
-            defaultVariantId: defVar.id,
-            selectedVariantId: defVar.id,
+            defaultVariantId: normalizedDefVar.id,
+            selectedVariantId: normalizedDefVar.id,
             originalAsset: entry.originalAsset,
-            thumbnailUrl: defVar.thumbnailUrl,
+            thumbnailUrl: normalizedDefVar.thumbnailUrl,
             variants,
           });
         }
@@ -640,7 +652,13 @@ class TapColorApp {
       // 2. Paint by Number entries (ONLY from paint_by_number/)
       for (const entry of sortedEntries) {
         if (entry.pbnVariants && entry.pbnVariants.length > 0) {
-          const pbnVar = entry.pbnVariants[0];
+          const variants = entry.pbnVariants.map(v => ({
+            ...v,
+            label: v.label || 'Original',
+            name: v.name || 'Original Lines',
+            jsonFile: v.jsonFile || `assets/converted/${v.id}.json`,
+          }));
+          const pbnVar = variants[0];
           dynamicMeta.push({
             id: `${entry.key}_pbn`,
             title: entry.title,
@@ -653,11 +671,7 @@ class TapColorApp {
             selectedVariantId: pbnVar.id,
             originalAsset: entry.pbnAsset || entry.originalAsset,
             thumbnailUrl: pbnVar.thumbnailUrl,
-            variants: entry.pbnVariants.map(v => ({
-              ...v,
-              label: v.label || 'Original',
-              name: v.name || 'Original Lines',
-            })),
+            variants,
           });
         }
       }
@@ -742,6 +756,18 @@ class TapColorApp {
       window.history.replaceState(null, '', url.toString());
     } catch (e) {
       console.warn('Could not update URL query params:', e);
+    }
+  }
+
+  clearArtworkUrlParams() {
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('art');
+      url.searchParams.delete('artwork');
+      url.searchParams.delete('variant');
+      window.history.replaceState(null, '', url.toString());
+    } catch (e) {
+      console.warn('Could not clear URL query params:', e);
     }
   }
 
@@ -1124,6 +1150,7 @@ class TapColorApp {
       await this.refreshOfflineCacheIndex();
       this.updateOfflineBannerUI();
       if (modalGallery) modalGallery.classList.remove('hidden');
+      this.clearArtworkUrlParams();
       if (this.activeCategory === 'saved') {
         await this.renderSavedGallery();
       } else if (!this.galleryPopulated && (this.activeCategory === 'classic' || this.activeCategory === 'diamond')) {
@@ -2328,10 +2355,165 @@ class TapColorApp {
     return luminance > 0.55 ? '#111827' : '#FFFFFF';
   }
 
+  createGalleryCard(meta) {
+    const card = document.createElement('div');
+    card.className = 'artwork-card';
+    card.dataset.category = meta.category;
+    card.dataset.tags = (meta.tags || []).join(',');
+    card._metaRef = meta;
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
+    card.setAttribute('aria-label', `${meta.title} by ${meta.artist}`);
+
+    const isDiamond = meta.category === 'diamond';
+    const activeVariant = meta.variants
+      ? (meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0])
+      : null;
+
+    const piecesCount = activeVariant ? activeVariant.pieces : meta.pieces;
+    card.dataset.pieces = String(piecesCount);
+
+    const thumbUrl = meta.originalAsset || (activeVariant ? activeVariant.thumbnailUrl : meta.thumbnailUrl) || '';
+
+    let resolutionSelectorHtml = '';
+    if (meta.variants && meta.variants.length > 1) {
+      resolutionSelectorHtml = `
+        <div class="artwork-resolution-selector">
+          <span class="resolution-title">Resolution / Difficulty:</span>
+          <div class="resolution-pills">
+            ${meta.variants.map(v => `
+              <button type="button" class="res-pill ${v.id === (activeVariant ? activeVariant.id : '') ? 'active' : ''}" data-variant-id="${escapeHtml(v.id)}" title="${escapeHtml(v.name)}: ${v.pieces} pieces, ${v.colors} colors">
+                ${escapeHtml(v.label)} <span class="res-pill-count">(${v.pieces})</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    card.innerHTML = `
+      <div class="artwork-thumb-wrap">
+        <img class="artwork-thumb-img artwork-thumb-catalog" src="${escapeHtml(resolveAssetUrl(thumbUrl))}" alt="${escapeHtml(meta.title)}" loading="lazy" decoding="async" width="280" height="200">
+        <span class="artwork-badge ${isDiamond ? 'diamond' : 'classic'}">
+          ${isDiamond ? '💎 Diamond Painting' : '🎨 Paint by Number'}
+        </span>
+      </div>
+      <div class="artwork-info">
+        <h4>${escapeHtml(meta.title)}</h4>
+        <span class="artwork-artist-tag">${escapeHtml(meta.artist)}</span>
+        <p>${escapeHtml(meta.desc)}</p>
+        ${resolutionSelectorHtml}
+        <div class="artwork-footer">
+          <span class="artwork-pieces-count">
+            ${isDiamond ? '💎' : '🎨'} <span class="card-pieces-count">${piecesCount}</span> Pieces
+          </span>
+          <div class="artwork-footer-actions">
+            <span class="offline-status-slot"></span>
+            <span class="btn-play-artwork">Start Coloring</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Resolution pill clicks
+    if (meta.variants) {
+      card.querySelectorAll('.res-pill').forEach(pill => {
+        pill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const varId = pill.dataset.variantId;
+          meta.selectedVariantId = varId;
+          const chosen = meta.variants.find(v => v.id === varId);
+          card.querySelectorAll('.res-pill').forEach(p => p.classList.remove('active'));
+          pill.classList.add('active');
+          if (chosen) {
+            card.dataset.pieces = String(chosen.pieces);
+            const numEl = card.querySelector('.card-pieces-count');
+            if (numEl) numEl.textContent = chosen.pieces;
+            if (!meta.originalAsset && chosen.thumbnailUrl) {
+              const thumbImg = card.querySelector('.artwork-thumb-catalog');
+              if (thumbImg) thumbImg.src = resolveAssetUrl(chosen.thumbnailUrl);
+            }
+            this.updateCardOfflineState(card, meta, chosen);
+          }
+        });
+      });
+    }
+
+    const openCard = () => {
+      const chosenVarId = meta.selectedVariantId || meta.defaultVariantId || meta.id;
+      const chosenVar = meta.variants
+        ? (meta.variants.find(v => v.id === chosenVarId) || meta.variants[0])
+        : null;
+      if (this.isOffline && !this.isVariantOfflineReady(meta, chosenVar)) {
+        this.showAlert('You are offline and this picture has not been saved for offline play yet. Reconnect to open it or tap "Save" while online.');
+        return;
+      }
+      this.selectArtwork(meta.id, chosenVarId);
+      document.getElementById('modal-gallery')?.classList.add('hidden');
+    };
+    card.addEventListener('click', openCard);
+    card.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && e.target === card) {
+        e.preventDefault();
+        openCard();
+      }
+    });
+
+    this.updateCardOfflineState(card, meta, activeVariant);
+    return card;
+  }
+
+  appendNextGalleryPage() {
+    const grid = document.getElementById('artwork-grid');
+    if (!grid) return;
+
+    if (this._galleryObserver) {
+      this._galleryObserver.disconnect();
+      this._galleryObserver = null;
+    }
+    grid.querySelector('.gallery-load-more')?.remove();
+
+    const items = this._filteredGalleryItems || [];
+    const total = items.length;
+    const start = this._renderedGalleryCount || 0;
+    const end = Math.min(total, start + GALLERY_PAGE_SIZE);
+
+    if (start < end) {
+      const frag = document.createDocumentFragment();
+      for (let i = start; i < end; i++) {
+        frag.appendChild(this.createGalleryCard(items[i]));
+      }
+      grid.appendChild(frag);
+      this._renderedGalleryCount = end;
+    }
+
+    if (this._renderedGalleryCount < total) {
+      const sentinel = document.createElement('div');
+      sentinel.className = 'gallery-load-more';
+      sentinel.innerHTML = `
+        <span class="gallery-load-more-status">Showing ${this._renderedGalleryCount} of ${total} pictures</span>
+        <button type="button" class="btn-load-more-gallery">Load More Pictures</button>
+      `;
+      sentinel.querySelector('.btn-load-more-gallery')?.addEventListener('click', () => {
+        this.appendNextGalleryPage();
+      });
+      grid.appendChild(sentinel);
+
+      if ('IntersectionObserver' in window) {
+        const scrollRoot = grid.closest('.modal-body') || null;
+        this._galleryObserver = new IntersectionObserver((entries) => {
+          if (entries.some(entry => entry.isIntersecting)) {
+            this.appendNextGalleryPage();
+          }
+        }, { root: scrollRoot, rootMargin: '400px 0px' });
+        this._galleryObserver.observe(sentinel);
+      }
+    }
+  }
+
   populateGalleryModal() {
     const grid = document.getElementById('artwork-grid');
     if (!grid) return;
-    grid.innerHTML = '';
     this.galleryPopulated = true;
 
     const category = (this.activeCategory === 'classic' || this.activeCategory === 'diamond')
@@ -2339,119 +2521,8 @@ class TapColorApp {
       : 'classic';
 
     this.renderGalleryTagFilter(category);
-
-    this.artworksMeta
-      .filter(meta => meta.category === category)
-      .forEach(meta => {
-      const card = document.createElement('div');
-      card.className = 'artwork-card';
-      card.dataset.category = meta.category;
-      card.dataset.tags = (meta.tags || []).join(',');
-      card._metaRef = meta;
-      card.setAttribute('role', 'button');
-      card.setAttribute('tabindex', '0');
-      card.setAttribute('aria-label', `${meta.title} by ${meta.artist}`);
-
-      const isDiamond = meta.category === 'diamond';
-      const activeVariant = meta.variants
-        ? (meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0])
-        : null;
-
-      const piecesCount = activeVariant ? activeVariant.pieces : meta.pieces;
-      card.dataset.pieces = String(piecesCount);
-
-      let resolutionSelectorHtml = '';
-      if (meta.variants && meta.variants.length > 1) {
-        resolutionSelectorHtml = `
-          <div class="artwork-resolution-selector">
-            <span class="resolution-title">Resolution / Difficulty:</span>
-            <div class="resolution-pills">
-              ${meta.variants.map(v => `
-                <button type="button" class="res-pill ${v.id === (activeVariant ? activeVariant.id : '') ? 'active' : ''}" data-variant-id="${escapeHtml(v.id)}" title="${escapeHtml(v.name)}: ${v.pieces} pieces, ${v.colors} colors">
-                  ${escapeHtml(v.label)} <span class="res-pill-count">(${v.pieces})</span>
-                </button>
-              `).join('')}
-            </div>
-          </div>
-        `;
-      }
-
-      card.innerHTML = `
-        <div class="artwork-thumb-wrap">
-          <canvas class="artwork-thumb-canvas" width="280" height="200"></canvas>
-          <span class="artwork-badge ${isDiamond ? 'diamond' : 'classic'}">
-            ${isDiamond ? '💎 Diamond Painting' : '🎨 Paint by Number'}
-          </span>
-        </div>
-        <div class="artwork-info">
-          <h4>${escapeHtml(meta.title)}</h4>
-          <span class="artwork-artist-tag">${escapeHtml(meta.artist)}</span>
-          <p>${escapeHtml(meta.desc)}</p>
-          ${resolutionSelectorHtml}
-          <div class="artwork-footer">
-            <span class="artwork-pieces-count">
-              ${isDiamond ? '💎' : '🎨'} <span class="card-pieces-count">${piecesCount}</span> Pieces
-            </span>
-            <div class="artwork-footer-actions">
-              <span class="offline-status-slot"></span>
-              <span class="btn-play-artwork">Start Coloring</span>
-            </div>
-          </div>
-        </div>
-      `;
-
-      // Resolution pill clicks
-      if (meta.variants) {
-        card.querySelectorAll('.res-pill').forEach(pill => {
-          pill.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const varId = pill.dataset.variantId;
-            meta.selectedVariantId = varId;
-            const chosen = meta.variants.find(v => v.id === varId);
-            card.querySelectorAll('.res-pill').forEach(p => p.classList.remove('active'));
-            pill.classList.add('active');
-            if (chosen) {
-              card.dataset.pieces = String(chosen.pieces);
-              const numEl = card.querySelector('.card-pieces-count');
-              if (numEl) numEl.textContent = chosen.pieces;
-              const thumbCanvas = card.querySelector('.artwork-thumb-canvas');
-              if (thumbCanvas) this.renderThumbnail(thumbCanvas, meta);
-              this.updateCardOfflineState(card, meta, chosen);
-            }
-          });
-        });
-      }
-
-      const openCard = () => {
-        const chosenVarId = meta.selectedVariantId || meta.defaultVariantId || meta.id;
-        const chosenVar = meta.variants
-          ? (meta.variants.find(v => v.id === chosenVarId) || meta.variants[0])
-          : null;
-        if (this.isOffline && !this.isVariantOfflineReady(meta, chosenVar)) {
-          this.showAlert('You are offline and this picture has not been saved for offline play yet. Reconnect to open it or tap "Save" while online.');
-          return;
-        }
-        this.selectArtwork(meta.id, chosenVarId);
-        document.getElementById('modal-gallery')?.classList.add('hidden');
-      };
-      card.addEventListener('click', openCard);
-      card.addEventListener('keydown', (e) => {
-        if ((e.key === 'Enter' || e.key === ' ') && e.target === card) {
-          e.preventDefault();
-          openCard();
-        }
-      });
-
-      grid.appendChild(card);
-
-      // Render thumbnail preview
-      const thumbCanvas = card.querySelector('.artwork-thumb-canvas');
-      this.renderThumbnail(thumbCanvas, meta);
-    });
-
     this.updatePbnPiecesFilterBounds();
     this.filterGalleryCards();
-    this.updateGalleryOfflineStates();
   }
 
   registerServiceWorker() {
@@ -2541,7 +2612,7 @@ class TapColorApp {
     if (this.savedArtworkIds.has(variant.id) || (meta && this.savedArtworkIds.has(meta.id))) {
       return true;
     }
-    return this.cachedArtworkUrls.has(this.normalizeAssetPath(variant.jsonFile));
+    return this.cachedArtworkUrls.has(this.normalizeAssetPath(resolveAssetUrl(variant.jsonFile)));
   }
 
   async downloadVariantForOffline(meta, variant, btnEl) {
@@ -2552,7 +2623,7 @@ class TapColorApp {
     }
 
     try {
-      const jsonUrl = variant.jsonFile;
+      const jsonUrl = resolveAssetUrl(variant.jsonFile);
       const jsonRes = await fetch(jsonUrl);
       if (!jsonRes.ok) throw new Error(`HTTP ${jsonRes.status}`);
       const jsonClone = jsonRes.clone();
@@ -2566,9 +2637,10 @@ class TapColorApp {
         await Promise.all(
           extraUrls.map(async (assetUrl) => {
             try {
-              const assetRes = await fetch(assetUrl);
+              const resolvedAssetUrl = resolveAssetUrl(assetUrl);
+              const assetRes = await fetch(resolvedAssetUrl);
               if (assetRes.ok) {
-                await cache.put(new URL(assetUrl, window.location.href).href, assetRes);
+                await cache.put(new URL(resolvedAssetUrl, window.location.href).href, assetRes);
               }
             } catch (_) {
               // Optional reveal/line image
@@ -2847,57 +2919,62 @@ class TapColorApp {
       tagFilter.classList.toggle('hidden', !showTags || (tagMenu && tagMenu.children.length === 0));
     }
 
+    if (this.activeCategory !== 'classic' && this.activeCategory !== 'diamond') {
+      return;
+    }
+
     const minPieces = minSlider ? Number(minSlider.value) : 0;
     const maxPieces = maxSlider ? Number(maxSlider.value) : Infinity;
     const hasTagFilters = this.activeTagFilters.size > 0;
-    let visibleCount = 0;
 
-    document.querySelectorAll('.artwork-card').forEach(card => {
-      const cardTags = card.dataset.tags ? card.dataset.tags.split(',').filter(Boolean) : [];
-      const matchesTag = !hasTagFilters || cardTags.some(t => this.activeTagFilters.has(t));
-
-      if (this.activeCategory === 'diamond') {
-        const show = card.dataset.category === 'diamond' && matchesTag;
-        card.style.display = show ? 'flex' : 'none';
-        if (show) visibleCount++;
-      } else if (this.activeCategory === 'classic') {
-        const isClassic = card.dataset.category === 'classic';
-        const pieces = Number(card.dataset.pieces || 0);
-        const matchesPieces = pieces >= minPieces && pieces <= maxPieces;
-        const show = isClassic && matchesTag && matchesPieces;
-        card.style.display = show ? 'flex' : 'none';
-        if (show) visibleCount++;
-      } else {
-        card.style.display = 'flex';
+    const filtered = this.artworksMeta.filter(meta => {
+      if (meta.category !== this.activeCategory) return false;
+      const tags = Array.isArray(meta.tags) ? meta.tags : [];
+      if (hasTagFilters && !tags.some(t => this.activeTagFilters.has(t))) return false;
+      if (this.activeCategory === 'classic') {
+        const activeVariant = meta.variants
+          ? (meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0])
+          : null;
+        const pieces = Number(activeVariant ? activeVariant.pieces : meta.pieces || 0);
+        if (pieces < minPieces || pieces > maxPieces) return false;
       }
+      return true;
     });
 
+    const visibleCount = filtered.length;
     if (countEl && this.activeCategory === 'classic') {
       countEl.textContent = `${visibleCount} ${visibleCount === 1 ? 'picture' : 'pictures'}`;
     }
 
-    if (grid) {
-      const existingEmpty = grid.querySelector('.gallery-empty-filter');
-      if (existingEmpty) existingEmpty.remove();
-      if (visibleCount === 0 && (this.activeCategory === 'classic' || this.activeCategory === 'diamond')) {
-        const emptyEl = document.createElement('div');
-        emptyEl.className = 'gallery-empty-filter';
-        emptyEl.innerHTML = `
-          <p>No pictures match the current filters.</p>
-          <button type="button" class="pbn-filter-reset">Show All Pictures</button>
-        `;
-        emptyEl.querySelector('button')?.addEventListener('click', () => {
-          this.activeTagFilters.clear();
-          this.syncTagDropdownUI();
-          const resetBtn = document.getElementById('btn-reset-pbn-filter');
-          if (resetBtn && !resetBtn.classList.contains('hidden')) {
-            resetBtn.click();
-          } else {
-            this.filterGalleryCards();
-          }
-        });
-        grid.appendChild(emptyEl);
-      }
+    if (!grid) return;
+    if (this._galleryObserver) {
+      this._galleryObserver.disconnect();
+      this._galleryObserver = null;
+    }
+    grid.innerHTML = '';
+    this._filteredGalleryItems = filtered;
+    this._renderedGalleryCount = 0;
+
+    if (visibleCount === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'gallery-empty-filter';
+      emptyEl.innerHTML = `
+        <p>No pictures match the current filters.</p>
+        <button type="button" class="pbn-filter-reset">Show All Pictures</button>
+      `;
+      emptyEl.querySelector('button')?.addEventListener('click', () => {
+        this.activeTagFilters.clear();
+        this.syncTagDropdownUI();
+        const resetBtn = document.getElementById('btn-reset-pbn-filter');
+        if (resetBtn && !resetBtn.classList.contains('hidden')) {
+          resetBtn.click();
+        } else {
+          this.filterGalleryCards();
+        }
+      });
+      grid.appendChild(emptyEl);
+    } else {
+      this.appendNextGalleryPage();
     }
   }
 
@@ -3563,7 +3640,11 @@ class TapColorApp {
 
     const loadPreviewImage = (src) => {
       const gen = ++studioImgGen;
+      const resolved = resolveAssetUrl(src);
       const img = new Image();
+      if (ASSETS_CDN_BASE && /^https?:/i.test(resolved)) {
+        img.crossOrigin = 'anonymous';
+      }
       img.onload = () => {
         if (gen !== studioImgGen) return;
         customImg = img;
@@ -3572,9 +3653,9 @@ class TapColorApp {
       };
       img.onerror = () => {
         if (gen !== studioImgGen) return;
-        console.warn('Could not load studio preview image:', src);
+        console.warn('Could not load studio preview image:', resolved);
       };
-      img.src = src;
+      img.src = resolved;
     };
 
     const presetButtons = document.querySelectorAll('.btn-preset');
@@ -3707,9 +3788,12 @@ class TapColorApp {
     const getActiveSourceImage = async () => {
       if (customImg) return customImg;
       const activeBtn = document.querySelector('.btn-preset.active[data-asset]');
-      const assetUrl = (activeBtn && activeBtn.dataset.asset) || 'assets/paint_by_number/fluffy-cow-3.jpeg';
+      const assetUrl = resolveAssetUrl((activeBtn && activeBtn.dataset.asset) || 'assets/paint_by_number/fluffy-cow-3.jpeg');
       return new Promise((resolve, reject) => {
         const img = new Image();
+        if (ASSETS_CDN_BASE && /^https?:/i.test(assetUrl)) {
+          img.crossOrigin = 'anonymous';
+        }
         img.onload = () => resolve(img);
         img.onerror = reject;
         img.src = assetUrl;
@@ -4024,7 +4108,11 @@ class TapColorApp {
     const loads = [];
     if (lineUrl) {
       loads.push(new Promise((resolve) => {
+        const resolvedLine = resolveAssetUrl(lineUrl);
         const img = new Image();
+        if (ASSETS_CDN_BASE && /^https?:/i.test(resolvedLine)) {
+          img.crossOrigin = 'anonymous';
+        }
         img.onload = () => {
           if (gen === this.lineArtGeneration && this.controller && typeof this.controller.set_line_art_image === 'function') {
             this.controller.set_line_art_image(img);
@@ -4032,15 +4120,19 @@ class TapColorApp {
           resolve();
         };
         img.onerror = () => {
-          console.warn('Could not load line art overlay:', lineUrl);
+          console.warn('Could not load line art overlay:', resolvedLine);
           resolve();
         };
-        img.src = lineUrl;
+        img.src = resolvedLine;
       }));
     }
     if (colorUrl && hasColorSetter) {
       loads.push(new Promise((resolve) => {
+        const resolvedColor = resolveAssetUrl(colorUrl);
         const img = new Image();
+        if (ASSETS_CDN_BASE && /^https?:/i.test(resolvedColor)) {
+          img.crossOrigin = 'anonymous';
+        }
         img.onload = () => {
           if (gen === this.lineArtGeneration && this.controller && typeof this.controller.set_color_art_image === 'function') {
             this.controller.set_color_art_image(img);
@@ -4048,10 +4140,10 @@ class TapColorApp {
           resolve();
         };
         img.onerror = () => {
-          console.warn('Could not load color art reveal image:', colorUrl);
+          console.warn('Could not load color art reveal image:', resolvedColor);
           resolve();
         };
-        img.src = colorUrl;
+        img.src = resolvedColor;
       }));
     }
     return loads.length ? Promise.all(loads) : Promise.resolve();
@@ -4128,7 +4220,7 @@ class TapColorApp {
 
       if (jsonPath) {
         try {
-          const res = await fetch(jsonPath);
+          const res = await fetch(resolveAssetUrl(jsonPath));
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const rawArtworkData = await res.json();
           if (gen !== this.loadGeneration) return;
@@ -4518,11 +4610,14 @@ class TapColorApp {
         await this.selectArtwork(counterpartMeta.id);
         return;
       } else if (this.currentArtworkMeta.originalAsset) {
-        const assetUrl = this.currentArtworkMeta.originalAsset;
+        const assetUrl = resolveAssetUrl(this.currentArtworkMeta.originalAsset);
         this.lastCustomTitle = this.currentArtworkMeta.title;
         try {
           this.lastCustomImage = await new Promise((resolve, reject) => {
             const img = new Image();
+            if (ASSETS_CDN_BASE && /^https?:/i.test(assetUrl)) {
+              img.crossOrigin = 'anonymous';
+            }
             img.onload = () => resolve(img);
             img.onerror = () => reject(new Error('Could not load source image'));
             img.src = assetUrl;

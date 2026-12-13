@@ -10,6 +10,7 @@ import os
 import sys
 import json
 import random
+import concurrent.futures
 
 try:
     from PIL import Image, ImageDraw, ImageOps
@@ -188,7 +189,6 @@ def kmeans_pp(samples, K, max_iter=12):
 # --- Diamond Art Generator ---
 def convert_to_diamond_art(img_path, N, K, title, artist, output_id, output_dir):
     json_path = os.path.join(output_dir, f"{output_id}.json")
-    thumb_path = os.path.join(output_dir, f"{output_id}_thumb.png")
 
     grid_rgb = load_framed_rgb_grid(img_path, N)
 
@@ -243,52 +243,6 @@ def convert_to_diamond_art(img_path, N, K, title, artist, output_id, output_dir)
 
     with open(json_path, 'w', encoding='utf-8') as f:
         json.dump(artwork, f, separators=(',', ':'))
-
-    # Render Thumbnail (280x200)
-    thumb_w, thumb_h = 280, 200
-    t_margin = 12
-    t_avail_w = thumb_w - t_margin * 2
-    t_avail_h = thumb_h - t_margin * 2
-    t_cell = min(t_avail_w / N, t_avail_h / N)
-    t_ox = (thumb_w - N * t_cell) / 2
-    t_oy = (thumb_h - N * t_cell) / 2
-
-    if HAS_PIL:
-        thumb_img = Image.new('RGB', (thumb_w, thumb_h), (15, 23, 42))
-        draw = ImageDraw.Draw(thumb_img)
-        drill_idx = 0
-        for r in range(N):
-            for c in range(N):
-                num = cells[drill_idx]
-                drill_idx += 1
-                col_hex = palette[num - 1]["hex"].lstrip('#')
-                col = tuple(int(col_hex[i:i+2], 16) for i in (0, 2, 4))
-                x0 = t_ox + c * t_cell
-                y0 = t_oy + r * t_cell
-                draw.rectangle([x0, y0, x0 + t_cell - 0.5, y0 + t_cell - 0.5], fill=col)
-                draw.rectangle([x0, y0, x0 + t_cell * 0.4, y0 + t_cell * 0.4], fill=(min(255, col[0]+50), min(255, col[1]+50), min(255, col[2]+50)))
-        thumb_img.save(thumb_path, 'PNG')
-    else:
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, thumb_w, thumb_h)
-        ctx = cairo.Context(surf)
-        ctx.set_source_rgb(15/255.0, 23/255.0, 42/255.0)
-        ctx.paint()
-        drill_idx = 0
-        for r in range(N):
-            for c in range(N):
-                num = cells[drill_idx]
-                drill_idx += 1
-                col_hex = palette[num - 1]["hex"].lstrip('#')
-                col = tuple(int(col_hex[i:i+2], 16) for i in (0, 2, 4))
-                x0 = t_ox + c * t_cell
-                y0 = t_oy + r * t_cell
-                ctx.set_source_rgb(col[0]/255.0, col[1]/255.0, col[2]/255.0)
-                ctx.rectangle(x0, y0, max(0.5, t_cell - 0.3), max(0.5, t_cell - 0.3))
-                ctx.fill()
-                ctx.set_source_rgb(min(255, col[0]+50)/255.0, min(255, col[1]+50)/255.0, min(255, col[2]+50)/255.0)
-                ctx.rectangle(x0, y0, t_cell * 0.4, t_cell * 0.4)
-                ctx.fill()
-        surf.write_to_png(thumb_path)
 
     print(f"  [Diamond] {output_id}: {N}x{N} ({len(cells)} drills, {len(palette)} colors)")
     return artwork
@@ -762,7 +716,6 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
     json_path = os.path.join(output_dir, f"{output_id}.json")
     lines_png_path = os.path.join(output_dir, f"{output_id}_lines.png")
     color_jpg_path = os.path.join(output_dir, f"{output_id}_color.jpg")
-    thumb_path = os.path.join(output_dir, f"{output_id}_thumb.png")
     line_art_url = f"assets/converted/{output_id}_lines.png"
     color_art_url = f"assets/converted/{output_id}_color.jpg"
 
@@ -816,67 +769,46 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
 
     regions = artwork["regions"]
     active_palette = artwork["palette"]
-    width = artwork["width"]
-    height = artwork["height"]
-
-    # Render Thumbnail (280x200 on clean paper background with crisp ink overlay)
-    thumb_w, thumb_h = 280, 200
-    ts = min((thumb_w - 16) / width, (thumb_h - 16) / height)
-    tox = (thumb_w - width * ts) / 2
-    toy = (thumb_h - height * ts) / 2
-
-    if HAS_PIL:
-        ss = 2
-        thumb_hi = Image.new('RGBA', (thumb_w * ss, thumb_h * ss), (248, 250, 252, 255))
-        draw = ImageDraw.Draw(thumb_hi)
-        for r in regions:
-            poly_pts = [(tox * ss + pt['x'] * ts * ss, toy * ss + pt['y'] * ts * ss) for pt in r['polygon']]
-            if len(poly_pts) >= 3:
-                hex_c = r['color_hex'].lstrip('#')
-                rgb_c = tuple(int(hex_c[i:i+2], 16) for i in (0, 2, 4)) + (255,)
-                draw.polygon(poly_pts, fill=rgb_c)
-        lines_im = Image.open(lines_png_path).convert('RGBA')
-        lines_scaled = lines_im.resize((int(round(width * ts * ss)), int(round(height * ts * ss))), Image.Resampling.LANCZOS)
-        thumb_hi.alpha_composite(lines_scaled, (int(round(tox * ss)), int(round(toy * ss))))
-        thumb_img = thumb_hi.resize((thumb_w, thumb_h), Image.Resampling.LANCZOS).convert('RGB')
-        thumb_img.save(thumb_path, 'PNG')
-    else:
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, thumb_w, thumb_h)
-        ctx = cairo.Context(surf)
-        ctx.set_source_rgb(248/255.0, 250/255.0, 252/255.0)
-        ctx.paint()
-        ctx.save()
-        ctx.translate(tox, toy)
-        ctx.scale(ts, ts)
-        ctx.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
-        for r in regions:
-            poly = r.get('polygon', [])
-            if len(poly) < 3:
-                continue
-            hex_c = r['color_hex'].lstrip('#')
-            rgb_c = tuple(int(hex_c[i:i+2], 16) for i in (0, 2, 4))
-            ctx.new_path()
-            ctx.move_to(poly[0]['x'], poly[0]['y'])
-            for pt in poly[1:]:
-                ctx.line_to(pt['x'], pt['y'])
-            ctx.close_path()
-            for hole in r.get('holes', []):
-                if len(hole) >= 3:
-                    ctx.move_to(hole[0]['x'], hole[0]['y'])
-                    for pt in hole[1:]:
-                        ctx.line_to(pt['x'], pt['y'])
-                    ctx.close_path()
-            ctx.set_source_rgb(rgb_c[0]/255.0, rgb_c[1]/255.0, rgb_c[2]/255.0)
-            ctx.fill()
-        # Composite crisp ink line-art overlay on top
-        lines_surf = cairo.ImageSurface.create_from_png(lines_png_path)
-        ctx.set_source_surface(lines_surf, 0, 0)
-        ctx.paint()
-        ctx.restore()
-        surf.write_to_png(thumb_path)
 
     print(f"  [Paint-by-Number] {output_id}: {len(regions)} regions, {len(active_palette)} colors")
     return artwork
+
+def _run_diamond_job(job):
+    """Worker entrypoint for converting a single diamond art resolution."""
+    art = convert_to_diamond_art(
+        img_path=job["img_path"],
+        N=job["grid"],
+        K=job["colors"],
+        title=job["title"],
+        artist=job["artist"],
+        output_id=job["art_id"],
+        output_dir=job["output_dir"],
+    )
+    variant = {
+        "id": job["art_id"],
+        "grid": job["grid"],
+        "pieces": len(art["cells"]) if "cells" in art else len(art["regions"]),
+        "colors": len(art["palette"]),
+    }
+    return job["key"], job["res_index"], variant
+
+
+def _run_pbn_job(job):
+    """Worker entrypoint for converting a single paint-by-number artwork."""
+    art = convert_to_paint_by_number(
+        img_path=job["img_path"],
+        title=job["title"],
+        artist=job["artist"],
+        output_id=job["art_id"],
+        output_dir=job["output_dir"],
+    )
+    variant = {
+        "id": job["art_id"],
+        "pieces": len(art["regions"]),
+        "colors": len(art["palette"]),
+    }
+    return job["key"], variant
+
 
 def main():
     import re
@@ -1154,15 +1086,30 @@ def main():
     pbn_only = '--pbn-only' in sys.argv
     force = '--force' in sys.argv
     explicit_tags = []
-    for a in sys.argv[1:]:
+    requested_jobs = os.cpu_count() or 1
+    args = []
+    argv_rest = sys.argv[1:]
+    idx_arg = 0
+    while idx_arg < len(argv_rest):
+        a = argv_rest[idx_arg]
         if a.startswith('--tags='):
             explicit_tags = [
                 re.sub(r'[^a-z0-9-]+', '-', t.strip().lower()).strip('-')
                 for t in a.split('=', 1)[1].split(',')
                 if t.strip()
             ]
-    args = [a for a in sys.argv[1:] if not a.startswith('-')]
+        elif a.startswith('--jobs='):
+            requested_jobs = max(1, int(a.split('=', 1)[1]))
+        elif a in ('-j', '--jobs') and idx_arg + 1 < len(argv_rest):
+            idx_arg += 1
+            requested_jobs = max(1, int(argv_rest[idx_arg]))
+        elif not a.startswith('-'):
+            args.append(a)
+        idx_arg += 1
     target_key = args[0].strip() if args else None
+
+    if not discovered:
+        print("No source artworks found. Run 'npm run assets:pull' to download originals from R2.")
 
     manifest_path = os.path.join(output_dir, "manifest.json")
     existing_manifest = {}
@@ -1175,6 +1122,10 @@ def main():
             print(f"Warning: could not read existing manifest ({e})")
 
     manifest_entries = []
+    entries_by_key = {}
+    pending_jobs = []
+    diamond_results = {}
+    pbn_results = {}
     preferred_order = list(METADATA_BY_KEY.keys())
     ordered_keys = [k for k in preferred_order if k in discovered] + [
         k for k in sorted(discovered.keys()) if k not in preferred_order
@@ -1208,34 +1159,38 @@ def main():
             for d_res in diamond_resolutions:
                 art_id = f"{key}_diamond_{d_res['suffix']}"
                 d_outputs.append(os.path.join(output_dir, f"{art_id}.json"))
-                d_outputs.append(os.path.join(output_dir, f"{art_id}_thumb.png"))
 
             if (pbn_only or (not force and is_up_to_date(item["diamond_path"], d_outputs))) and prev.get("diamondVariants"):
-                diamond_variants = prev["diamondVariants"]
+                diamond_variants = [
+                    {
+                        "id": v["id"],
+                        "grid": v["grid"],
+                        "pieces": v["pieces"],
+                        "colors": v["colors"],
+                    }
+                    for v in prev["diamondVariants"]
+                ]
             else:
-                print(f"\nConverting Diamond Art for '{meta['title']}' ({item['diamond_rel']}):")
-                for d_res in diamond_resolutions:
+                print(f"Queuing Diamond Art for '{meta['title']}' ({item['diamond_rel']})")
+                for res_index, d_res in enumerate(diamond_resolutions):
                     art_id = f"{key}_diamond_{d_res['suffix']}"
                     variant_title = f"{meta['title']} ({d_res['name']} Diamond)"
-                    art = convert_to_diamond_art(
-                        img_path=item["diamond_path"],
-                        N=d_res["grid"],
-                        K=d_res["colors"],
-                        title=variant_title,
-                        artist=meta["artist"],
-                        output_id=art_id,
-                        output_dir=output_dir
-                    )
-                    diamond_variants.append({
-                        "id": art_id,
-                        "resolution": d_res["name"],
-                        "label": d_res["label"],
-                        "grid": d_res["grid"],
-                        "pieces": len(art["cells"]) if "cells" in art else len(art["regions"]),
-                        "colors": len(art["palette"]),
-                        "jsonFile": f"assets/converted/{art_id}.json",
-                        "thumbnailUrl": f"assets/converted/{art_id}_thumb.png",
-                    })
+                    pending_jobs.append((
+                        "diamond",
+                        {
+                            "key": key,
+                            "res_index": res_index,
+                            "img_path": item["diamond_path"],
+                            "grid": d_res["grid"],
+                            "colors": d_res["colors"],
+                            "resolution": d_res["name"],
+                            "label": d_res["label"],
+                            "title": variant_title,
+                            "artist": meta["artist"],
+                            "art_id": art_id,
+                            "output_dir": output_dir,
+                        },
+                    ))
 
         # 2. Paint-by-Number (ONLY for images in public/assets/paint_by_number/)
         pbn_variants = []
@@ -1244,31 +1199,32 @@ def main():
             p_outputs = [
                 os.path.join(output_dir, f"{art_id}.json"),
                 os.path.join(output_dir, f"{art_id}_lines.png"),
-                os.path.join(output_dir, f"{art_id}_thumb.png"),
+                os.path.join(output_dir, f"{art_id}_color.jpg"),
             ]
             if not force and is_up_to_date(item["pbn_path"], p_outputs) and prev.get("pbnVariants"):
-                pbn_variants = prev["pbnVariants"]
+                pbn_variants = [
+                    {
+                        "id": v["id"],
+                        "pieces": v["pieces"],
+                        "colors": v["colors"],
+                    }
+                    for v in prev["pbnVariants"]
+                ]
             else:
-                print(f"\nConverting Paint-by-Number for '{meta['title']}' ({item['pbn_rel']}):")
-                art = convert_to_paint_by_number(
-                    img_path=item["pbn_path"],
-                    title=meta["title"],
-                    artist=meta["artist"],
-                    output_id=art_id,
-                    output_dir=output_dir
-                )
-                pbn_variants = [{
-                    "id": art_id,
-                    "resolution": "Original",
-                    "pieces": len(art["regions"]),
-                    "colors": len(art["palette"]),
-                    "jsonFile": f"assets/converted/{art_id}.json",
-                    "lineArtUrl": f"assets/converted/{art_id}_lines.png",
-                    "colorArtUrl": f"assets/converted/{art_id}_color.jpg",
-                    "thumbnailUrl": f"assets/converted/{art_id}_thumb.png",
-                }]
+                print(f"Queuing Paint-by-Number for '{meta['title']}' ({item['pbn_rel']})")
+                pending_jobs.append((
+                    "pbn",
+                    {
+                        "key": key,
+                        "img_path": item["pbn_path"],
+                        "title": meta["title"],
+                        "artist": meta["artist"],
+                        "art_id": art_id,
+                        "output_dir": output_dir,
+                    },
+                ))
 
-        manifest_entries.append({
+        entry = {
             "key": key,
             "title": meta["title"],
             "artist": meta["artist"],
@@ -1279,22 +1235,58 @@ def main():
             "pbnAsset": item["pbn_rel"],
             "diamondVariants": diamond_variants,
             "pbnVariants": pbn_variants,
-        })
+        }
+        manifest_entries.append(entry)
+        entries_by_key[key] = entry
+
+    if pending_jobs:
+        workers = min(max(1, requested_jobs), len(pending_jobs))
+        if workers == 1:
+            for kind, job in pending_jobs:
+                if kind == "diamond":
+                    k, res_idx, variant = _run_diamond_job(job)
+                    diamond_results.setdefault(k, []).append((res_idx, variant))
+                else:
+                    k, variant = _run_pbn_job(job)
+                    pbn_results[k] = [variant]
+        else:
+            print(f"Running {len(pending_jobs)} conversion jobs across {workers} workers...")
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as executor:
+                future_to_kind = {}
+                for kind, job in pending_jobs:
+                    fn = _run_diamond_job if kind == "diamond" else _run_pbn_job
+                    future_to_kind[executor.submit(fn, job)] = kind
+                for future in concurrent.futures.as_completed(future_to_kind):
+                    kind = future_to_kind[future]
+                    res = future.result()
+                    if kind == "diamond":
+                        k, res_idx, variant = res
+                        diamond_results.setdefault(k, []).append((res_idx, variant))
+                    else:
+                        k, variant = res
+                        pbn_results[k] = [variant]
+
+        for k, indexed_variants in diamond_results.items():
+            indexed_variants.sort(key=lambda item: item[0])
+            entries_by_key[k]["diamondVariants"] = [v for _, v in indexed_variants]
+        for k, variants in pbn_results.items():
+            entries_by_key[k]["pbnVariants"] = variants
 
     manifest_entries.sort(key=lambda e: e.get("addedAt", 0), reverse=True)
 
     with open(manifest_path, 'w', encoding='utf-8') as f:
-        json.dump(manifest_entries, f, indent=2)
+        json.dump(manifest_entries, f, separators=(',', ':'))
     print(f"Manifest saved to {manifest_path} with {len(manifest_entries)} gallery entries.")
 
     if not target_key and not pbn_only:
         keep_files = {"manifest.json"}
         for entry in manifest_entries:
-            for v in entry.get("diamondVariants", []) + entry.get("pbnVariants", []):
-                for field in ("jsonFile", "lineArtUrl", "colorArtUrl", "thumbnailUrl"):
-                    rel = v.get(field)
-                    if rel:
-                        keep_files.add(os.path.basename(rel))
+            for v in entry.get("diamondVariants", []):
+                keep_files.add(f"{v['id']}.json")
+            for v in entry.get("pbnVariants", []):
+                keep_files.add(f"{v['id']}.json")
+                keep_files.add(f"{v['id']}_lines.png")
+                keep_files.add(f"{v['id']}_color.jpg")
         pruned = 0
         for fname in os.listdir(output_dir):
             if fname not in keep_files:

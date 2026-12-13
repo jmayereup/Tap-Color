@@ -4,6 +4,10 @@
   "description": "A polished tap-to-color game compiled to WebAssembly with Rust and HTML5 Canvas",
   "type": "module",
   "scripts": {
+    "assets:pull": "python3 scripts/r2_assets.py pull",
+    "assets:push": "python3 scripts/r2_assets.py push",
+    "assets:push-dist": "python3 scripts/r2_assets.py push-dist",
+    "assets:status": "python3 scripts/r2_assets.py status",
     "build:assets": "python3 scripts/convert_artworks.py",
     "build:wasm": "wasm-pack build --target web --out-dir public/pkg",
     "dev": "vite",

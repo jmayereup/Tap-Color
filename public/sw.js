@@ -1,5 +1,7 @@
 const BUILD_VERSION = '__SW_BUILD_VERSION__';
 const PRECACHE_URLS = __SW_PRECACHE_URLS__;
+const RAW_ASSETS_CDN_ORIGIN = '__SW_ASSETS_CDN_ORIGIN__';
+const ASSETS_CDN_ORIGIN = RAW_ASSETS_CDN_ORIGIN !== ('__SW_' + 'ASSETS_CDN_ORIGIN__') ? RAW_ASSETS_CDN_ORIGIN : '';
 
 const IS_STAMPED = BUILD_VERSION !== ('__SW_' + 'BUILD_VERSION__') && Array.isArray(PRECACHE_URLS);
 const SHELL_CACHE = `tap-color-shell-${BUILD_VERSION}`;
@@ -140,7 +142,7 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return;
+  if (url.origin !== self.location.origin && (!ASSETS_CDN_ORIGIN || url.origin !== ASSETS_CDN_ORIGIN)) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(handleNavigation(request));
@@ -151,16 +153,16 @@ self.addEventListener('fetch', (event) => {
 
   // 1. Catalog index & gallery thumbnails -> Stale-While-Revalidate
   if (
-    pathname === '/assets/converted/manifest.json' ||
-    pathname.startsWith('/assets/paint_by_number/') ||
-    pathname.startsWith('/assets/diamond_art_only/')
+    pathname.endsWith('/assets/converted/manifest.json') ||
+    pathname.includes('/assets/paint_by_number/') ||
+    pathname.includes('/assets/diamond_art_only/')
   ) {
     event.respondWith(handleStaleWhileRevalidate(request, CATALOG_CACHE, MAX_CATALOG_ENTRIES));
     return;
   }
 
   // 2. Converted artwork payloads (JSON, line-art PNG, color reveal JPG) -> Cache-First + LRU
-  if (pathname.startsWith('/assets/converted/')) {
+  if (pathname.includes('/assets/converted/')) {
     event.respondWith(handleCacheFirst(request, ARTWORK_CACHE, MAX_ARTWORK_ENTRIES));
     return;
   }

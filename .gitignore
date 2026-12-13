@@ -20,6 +20,13 @@ dist-ssr/
 *.local
 public/assets/converted/
 
+# Source artwork originals (stored in Cloudflare R2; sync via npm run assets:pull / assets:push)
+public/assets/paint_by_number/
+public/assets/diamond_art_only/
+
+# Cloudflare Wrangler
+.wrangler/
+
 # Vite / Dev Server Cache
 .vite/
 

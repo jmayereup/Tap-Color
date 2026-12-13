@@ -61,10 +61,20 @@ function swPrecachePlugin() {
       }
       const buildVersion = hash.digest('hex').slice(0, 12);
 
+      let cdnOrigin = '';
+      if (process.env.VITE_ASSETS_CDN_URL) {
+        try {
+          cdnOrigin = new URL(process.env.VITE_ASSETS_CDN_URL).origin;
+        } catch (_) {
+          cdnOrigin = '';
+        }
+      }
+
       let swCode = fs.readFileSync(swPath, 'utf8');
       swCode = swCode
         .replace("'__SW_BUILD_VERSION__'", JSON.stringify(buildVersion))
-        .replace('__SW_PRECACHE_URLS__', JSON.stringify(sortedUrls, null, 2));
+        .replace('__SW_PRECACHE_URLS__', JSON.stringify(sortedUrls, null, 2))
+        .replace("'__SW_ASSETS_CDN_ORIGIN__'", JSON.stringify(cdnOrigin));
 
       fs.writeFileSync(swPath, swCode, 'utf8');
       console.log(`[sw] Stamped dist/sw.js (version ${buildVersion}, ${sortedUrls.length} precache entries)`);
