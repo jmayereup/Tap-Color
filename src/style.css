@@ -3838,8 +3838,93 @@ html.has-iab-banner .modal-card {
   max-height: calc(95dvh - var(--iab-banner-height, 0px));
 }
 
+/* ==========================================================================
+   Offline & PWA Gallery States
+   ========================================================================== */
+.gallery-offline-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 20px 12px;
+  padding: 9px 14px;
+  border-radius: var(--radius-md);
+  background: rgba(200, 146, 54, 0.14);
+  border: 1px solid rgba(200, 146, 54, 0.38);
+  color: var(--text-main);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.gallery-offline-banner.hidden {
+  display: none;
+}
+
+.artwork-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.offline-ready-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent-primary-hover);
+  background: rgba(79, 109, 90, 0.12);
+  border: 1px solid rgba(79, 109, 90, 0.25);
+}
+
+.offline-needed-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  border-radius: var(--radius-full);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-dim);
+  background: rgba(46, 37, 32, 0.06);
+}
+
+.btn-offline-save {
+  font-family: var(--font-family);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.btn-offline-save:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary-hover);
+  background: rgba(79, 109, 90, 0.08);
+}
+
+.btn-offline-save:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.artwork-card--offline-unavailable {
+  opacity: 0.6;
+}
+
+.artwork-card--offline-unavailable .btn-play-artwork {
+  display: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .iab-banner-dismiss {
+  .iab-banner-dismiss,
+  .btn-offline-save {
     transition: none;
   }
 }

@@ -12,6 +12,23 @@ const STORE_DATA = 'artwork_data';
 class TapColorStorage {
   constructor() {
     this.dbPromise = null;
+    this.persistRequested = false;
+  }
+
+  /**
+   * Requests persistent storage from the browser once per session so
+   * IndexedDB progress and Cache Storage artworks are less likely to be evicted.
+   */
+  requestPersistentStorage() {
+    if (this.persistRequested) return;
+    this.persistRequested = true;
+    try {
+      if (navigator.storage && typeof navigator.storage.persist === 'function') {
+        navigator.storage.persist().catch(() => {});
+      }
+    } catch (_) {
+      // Ignore environments without StorageManager.persist
+    }
   }
 
   /**
@@ -93,6 +110,7 @@ class TapColorStorage {
    * @returns {Promise<string>} The saved artwork ID.
    */
   async saveArtworkRecord(record) {
+    this.requestPersistentStorage();
     const db = await this.getDB();
     const id = record.id || `art_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const artworkData = record.artworkData || null;

@@ -8,11 +8,13 @@
   <title>Coloring Studio</title>
   <meta name="description"
     content="A gorgeous, relaxing tap-to-color game compiled to WebAssembly with Rust and HTML5 Canvas.">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link
-    href="https://fonts.googleapis.com/css2?family=Lora:wght@500;600;700&family=Outfit:wght@400;500;600;700;800&display=swap"
-    rel="stylesheet">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#4F6D5A">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Coloring Studio">
   <link rel="stylesheet" href="/src/style.css">
   <script>
     try {
@@ -229,6 +231,11 @@
           <button class="gallery-tab" data-tab="saved" id="tab-saved-btn">🖼️ My Pictures <span class="tab-badge"
               id="saved-badge">0</span></button>
           <button class="gallery-tab" data-tab="custom">📸 Make from Photo</button>
+        </div>
+
+        <div id="gallery-offline-banner" class="gallery-offline-banner hidden" role="status" aria-live="polite">
+          <span class="gallery-offline-icon" aria-hidden="true">✈️</span>
+          <span>Offline mode — saved &amp; downloaded pictures are ready to play.</span>
         </div>
 
         <!-- Gallery Category Tag Filter -->

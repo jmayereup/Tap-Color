@@ -1,4 +1,12 @@
 // Tap Color • WebAssembly & Diamond Art Studio Engine
+import '@fontsource/lora/500.css';
+import '@fontsource/lora/600.css';
+import '@fontsource/lora/700.css';
+import '@fontsource/outfit/400.css';
+import '@fontsource/outfit/500.css';
+import '@fontsource/outfit/600.css';
+import '@fontsource/outfit/700.css';
+import '@fontsource/outfit/800.css';
 import { storage } from './storage.js';
 import { vectorizeImage, generateThumbnailBlob, kmeans, detectContentBounds } from './vectorizer.js';
 import { initInAppBrowserBanner } from './inAppBrowser.js';
@@ -280,6 +288,11 @@ class TapColorApp {
     // Custom alert & confirm dialog state
     this.dialogResolve = null;
     this.dialogPreviousFocus = null;
+
+    // Offline & PWA cache state
+    this.isOffline = typeof navigator !== 'undefined' ? !navigator.onLine : false;
+    this.cachedArtworkUrls = new Set();
+    this.savedArtworkIds = new Set();
 
     this.artworksMeta = [
       // 6 Country Life Diamond Art Masterpieces (High-Resolution Diamond Grids)
@@ -804,8 +817,10 @@ class TapColorApp {
       });
       this.setupCanvasDpi();
       this.bindEvents();
+      this.registerServiceWorker();
+      this.bindNetworkEvents();
 
-      // Start WASM loading in parallel with manifest metadata & saved badge
+      // Start WASM loading in parallel with manifest metadata, saved badge & offline cache index
       const wasmPromise = (async () => {
         try {
           const baseUrl = import.meta.env.BASE_URL || '/';
@@ -822,6 +837,7 @@ class TapColorApp {
       await Promise.all([
         this.loadManifestMeta(),
         this.updateSavedBadge(),
+        this.refreshOfflineCacheIndex(),
       ]);
 
       const initialTarget = await this.resolveInitialArtwork();
@@ -1105,11 +1121,15 @@ class TapColorApp {
     const modalGallery = document.getElementById('modal-gallery');
     document.getElementById('btn-gallery')?.addEventListener('click', async () => {
       await this.flushAutosave();
+      await this.refreshOfflineCacheIndex();
+      this.updateOfflineBannerUI();
       if (modalGallery) modalGallery.classList.remove('hidden');
       if (this.activeCategory === 'saved') {
         await this.renderSavedGallery();
       } else if (!this.galleryPopulated && (this.activeCategory === 'classic' || this.activeCategory === 'diamond')) {
         this.setActiveGalleryTab(this.activeCategory);
+      } else {
+        this.updateGalleryOfflineStates();
       }
     });
 
@@ -2327,6 +2347,7 @@ class TapColorApp {
       card.className = 'artwork-card';
       card.dataset.category = meta.category;
       card.dataset.tags = (meta.tags || []).join(',');
+      card._metaRef = meta;
       card.setAttribute('role', 'button');
       card.setAttribute('tabindex', '0');
       card.setAttribute('aria-label', `${meta.title} by ${meta.artist}`);
@@ -2371,7 +2392,10 @@ class TapColorApp {
             <span class="artwork-pieces-count">
               ${isDiamond ? '💎' : '🎨'} <span class="card-pieces-count">${piecesCount}</span> Pieces
             </span>
-            <span class="btn-play-artwork">Start Coloring</span>
+            <div class="artwork-footer-actions">
+              <span class="offline-status-slot"></span>
+              <span class="btn-play-artwork">Start Coloring</span>
+            </div>
           </div>
         </div>
       `;
@@ -2392,6 +2416,7 @@ class TapColorApp {
               if (numEl) numEl.textContent = chosen.pieces;
               const thumbCanvas = card.querySelector('.artwork-thumb-canvas');
               if (thumbCanvas) this.renderThumbnail(thumbCanvas, meta);
+              this.updateCardOfflineState(card, meta, chosen);
             }
           });
         });
@@ -2399,6 +2424,13 @@ class TapColorApp {
 
       const openCard = () => {
         const chosenVarId = meta.selectedVariantId || meta.defaultVariantId || meta.id;
+        const chosenVar = meta.variants
+          ? (meta.variants.find(v => v.id === chosenVarId) || meta.variants[0])
+          : null;
+        if (this.isOffline && !this.isVariantOfflineReady(meta, chosenVar)) {
+          this.showAlert('You are offline and this picture has not been saved for offline play yet. Reconnect to open it or tap "Save" while online.');
+          return;
+        }
         this.selectArtwork(meta.id, chosenVarId);
         document.getElementById('modal-gallery')?.classList.add('hidden');
       };
@@ -2419,6 +2451,185 @@ class TapColorApp {
 
     this.updatePbnPiecesFilterBounds();
     this.filterGalleryCards();
+    this.updateGalleryOfflineStates();
+  }
+
+  registerServiceWorker() {
+    if (!import.meta.env.PROD || !('serviceWorker' in navigator)) return;
+    const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
+    const swUrl = `${baseUrl}/sw.js`;
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register(swUrl).then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const next = reg.installing;
+          if (!next) return;
+          next.addEventListener('statechange', () => {
+            if (next.state === 'installed' && navigator.serviceWorker.controller) {
+              console.info('[sw] New version cached and ready for next reload.');
+            }
+          });
+        });
+      }).catch((err) => {
+        console.warn('[sw] Service worker registration failed:', err);
+      });
+    });
+  }
+
+  bindNetworkEvents() {
+    const sync = async () => {
+      this.isOffline = !navigator.onLine;
+      this.updateOfflineBannerUI();
+      await this.refreshOfflineCacheIndex();
+      this.updateGalleryOfflineStates();
+    };
+    window.addEventListener('online', sync);
+    window.addEventListener('offline', sync);
+    this.updateOfflineBannerUI();
+  }
+
+  updateOfflineBannerUI() {
+    const banner = document.getElementById('gallery-offline-banner');
+    if (banner) {
+      banner.classList.toggle('hidden', !this.isOffline);
+    }
+  }
+
+  normalizeAssetPath(urlPath) {
+    if (!urlPath) return '';
+    try {
+      const parsed = new URL(urlPath, window.location.origin);
+      return parsed.pathname.replace(/^\/+/, '');
+    } catch (_) {
+      return String(urlPath).replace(/^\/+/, '');
+    }
+  }
+
+  async refreshOfflineCacheIndex() {
+    const cached = new Set();
+    const saved = new Set();
+
+    try {
+      if ('caches' in window) {
+        const cache = await caches.open('tap-color-artworks-v1');
+        const keys = await cache.keys();
+        for (const req of keys) {
+          cached.add(this.normalizeAssetPath(req.url));
+        }
+      }
+    } catch (_) {
+      // Cache Storage unavailable
+    }
+
+    try {
+      const records = await storage.getAllArtworks();
+      for (const rec of records) {
+        if ((rec.filledCount || 0) > 0 || rec.completed) {
+          if (rec.id) saved.add(rec.id);
+          if (rec.variantId) saved.add(rec.variantId);
+        }
+      }
+    } catch (_) {
+      // IndexedDB unavailable
+    }
+
+    this.cachedArtworkUrls = cached;
+    this.savedArtworkIds = saved;
+  }
+
+  isVariantOfflineReady(meta, variant) {
+    if (!variant || !variant.jsonFile) return true;
+    if (this.savedArtworkIds.has(variant.id) || (meta && this.savedArtworkIds.has(meta.id))) {
+      return true;
+    }
+    return this.cachedArtworkUrls.has(this.normalizeAssetPath(variant.jsonFile));
+  }
+
+  async downloadVariantForOffline(meta, variant, btnEl) {
+    if (!variant || !variant.jsonFile) return;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = 'Saving…';
+    }
+
+    try {
+      const jsonUrl = variant.jsonFile;
+      const jsonRes = await fetch(jsonUrl);
+      if (!jsonRes.ok) throw new Error(`HTTP ${jsonRes.status}`);
+      const jsonClone = jsonRes.clone();
+      const rawData = await jsonRes.json();
+
+      if ('caches' in window) {
+        const cache = await caches.open('tap-color-artworks-v1');
+        await cache.put(new URL(jsonUrl, window.location.href).href, jsonClone);
+
+        const extraUrls = [rawData?.line_art_url, rawData?.color_art_url].filter(Boolean);
+        await Promise.all(
+          extraUrls.map(async (assetUrl) => {
+            try {
+              const assetRes = await fetch(assetUrl);
+              if (assetRes.ok) {
+                await cache.put(new URL(assetUrl, window.location.href).href, assetRes);
+              }
+            } catch (_) {
+              // Optional reveal/line image
+            }
+          })
+        );
+      }
+
+      await this.refreshOfflineCacheIndex();
+      this.updateGalleryOfflineStates();
+    } catch (err) {
+      console.warn('Failed to download artwork for offline play:', err);
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = '⬇ Save';
+      }
+      this.showAlert('Could not save this picture for offline play. Please check your internet connection.');
+    }
+  }
+
+  updateCardOfflineState(card, meta, variant) {
+    const slot = card.querySelector('.offline-status-slot');
+    if (!slot) return;
+
+    const ready = this.isVariantOfflineReady(meta, variant);
+    card.classList.toggle('artwork-card--offline-unavailable', this.isOffline && !ready);
+
+    if (ready) {
+      slot.innerHTML = '<span class="offline-ready-badge" title="Saved for offline play">✓ Offline</span>';
+      return;
+    }
+
+    if (this.isOffline) {
+      slot.innerHTML = '<span class="offline-needed-badge">Needs internet</span>';
+      return;
+    }
+
+    slot.innerHTML = '';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn-offline-save';
+    btn.textContent = '⬇ Save';
+    btn.title = 'Download this picture so you can color it offline';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.downloadVariantForOffline(meta, variant, btn);
+    });
+    slot.appendChild(btn);
+  }
+
+  updateGalleryOfflineStates() {
+    const grid = document.getElementById('artwork-grid');
+    if (!grid) return;
+    grid.querySelectorAll('.artwork-card').forEach((card) => {
+      const meta = card._metaRef;
+      if (!meta) return;
+      const activeVariant = meta.variants
+        ? (meta.variants.find(v => v.id === (meta.selectedVariantId || meta.defaultVariantId)) || meta.variants[0])
+        : null;
+      this.updateCardOfflineState(card, meta, activeVariant);
+    });
   }
 
   updatePbnPiecesFilterBounds() {
@@ -3932,6 +4143,10 @@ class TapColorApp {
         } catch (err) {
           if (gen !== this.loadGeneration) return;
           console.error('Failed to load artwork JSON from ' + jsonPath, err);
+          if (!navigator.onLine) {
+            this.showAlert('You are offline and this picture is not saved on your device yet. Connect to the internet to load it.');
+            return;
+          }
           if (this.controller) {
             this.controller.load_artwork(id);
           }

@@ -1,0 +1,42 @@
+# Immutable Vite-hashed JS, CSS, and self-hosted font bundles
+/assets/*.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.css
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.woff2
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.woff
+  Cache-Control: public, max-age=31536000, immutable
+
+# Artwork payloads & thumbnails (on-demand cached by SW too)
+/assets/converted/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/assets/paint_by_number/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+/assets/diamond_art_only/*
+  Cache-Control: public, max-age=86400, stale-while-revalidate=604800
+
+# Entry points, SW, manifest, catalog index, and un-hashed WASM: always revalidate
+/
+  Cache-Control: public, max-age=0, must-revalidate
+
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/sw.js
+  Cache-Control: public, max-age=0, must-revalidate
+
+/manifest.webmanifest
+  Cache-Control: public, max-age=0, must-revalidate
+
+/assets/converted/manifest.json
+  Cache-Control: public, max-age=0, must-revalidate
+
+/pkg/*
+  Cache-Control: public, max-age=0, must-revalidate
+
