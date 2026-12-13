@@ -93,6 +93,32 @@ async function handleNavigation(request) {
   }
 }
 
+async function handleNetworkFirst(request, cacheName, maxEntries, timeoutMs = 4000) {
+  const cache = await caches.open(cacheName);
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  let networkRes = null;
+  try {
+    networkRes = await fetch(request, {
+      cache: 'no-cache',
+      signal: controller.signal,
+    });
+    if (networkRes && networkRes.ok) {
+      await putLru(cacheName, request, networkRes.clone(), maxEntries);
+      return networkRes;
+    }
+  } catch (_) {
+    // Fall back to cached manifest if network fails or times out
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  return networkRes || new Response('', { status: 504 });
+}
+
 async function handleStaleWhileRevalidate(request, cacheName, maxEntries) {
   const cache = await caches.open(cacheName);
   const cached = await cache.match(request);
@@ -151,9 +177,14 @@ self.addEventListener('fetch', (event) => {
 
   const pathname = url.pathname;
 
-  // 1. Catalog index & gallery thumbnails -> Stale-While-Revalidate
+  // 1. Catalog index -> Network-First (4s timeout) so newly added photos appear immediately on reload
+  if (pathname.endsWith('/assets/converted/manifest.json')) {
+    event.respondWith(handleNetworkFirst(request, CATALOG_CACHE, MAX_CATALOG_ENTRIES, 4000));
+    return;
+  }
+
+  // 2. Gallery thumbnails -> Stale-While-Revalidate
   if (
-    pathname.endsWith('/assets/converted/manifest.json') ||
     pathname.includes('/assets/paint_by_number/') ||
     pathname.includes('/assets/diamond_art_only/')
   ) {

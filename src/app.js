@@ -263,6 +263,9 @@ class TapColorApp {
     this._visiblePaletteSig = null;
     this._lastPaletteVisibilitySync = 0;
     this._allColorsCompleted = false;
+    this._lastManifestCheckAt = 0;
+    this._manifestRefreshInFlight = null;
+    this._galleryRefreshStatusTimer = null;
 
     // Multi-touch & touchscreen controls
     this.touchPinchDist = 0;
@@ -611,12 +614,25 @@ class TapColorApp {
     ];
   }
 
-  async loadManifestMeta() {
+  async loadManifestMeta({ bypassHttpCache = false } = {}) {
+    const catalogSig = (list) => list
+      .map(a => `${a.id}:${a.title}:${a.pieces}:${(a.variants || []).map(v => v.id).join(',')}`)
+      .join('|');
+    const prevIds = new Set(this.artworksMeta.map(a => a.id));
+    const prevSelectedVariants = new Map(this.artworksMeta.map(a => [a.id, a.selectedVariantId]));
+    const prevSig = catalogSig(this.artworksMeta);
+
     try {
-      const res = await fetch(resolveAssetUrl('assets/converted/manifest.json'));
-      if (!res.ok) return;
+      const url = resolveAssetUrl('assets/converted/manifest.json');
+      const res = await fetch(url, bypassHttpCache ? { cache: 'no-cache' } : undefined);
+      if (!res.ok) {
+        return { ok: false, changed: false, addedCount: 0, totalCount: this.artworksMeta.length };
+      }
       const entries = await res.json();
-      if (!Array.isArray(entries) || entries.length === 0) return;
+      if (!Array.isArray(entries) || entries.length === 0) {
+        return { ok: false, changed: false, addedCount: 0, totalCount: this.artworksMeta.length };
+      }
+      this._lastManifestCheckAt = Date.now();
 
       const sortedEntries = [...entries].sort((a, b) => (b.addedAt || 0) - (a.addedAt || 0));
       const dynamicMeta = [];
@@ -632,8 +648,13 @@ class TapColorApp {
             name: v.grid === 80 ? 'Cozy Canvas' : (v.grid === 120 ? 'Standard Kit' : (v.grid === 160 ? 'Masterpiece Ultra' : v.resolution)),
           }));
           const normalizedDefVar = variants.find(v => v.id === defVar.id) || variants[0];
+          const itemId = `${entry.key}_diamond`;
+          const prevSelected = prevSelectedVariants.get(itemId);
+          const preservedVariant = prevSelected && variants.some(v => v.id === prevSelected)
+            ? prevSelected
+            : normalizedDefVar.id;
           dynamicMeta.push({
-            id: `${entry.key}_diamond`,
+            id: itemId,
             title: entry.title,
             artist: entry.artist,
             category: 'diamond',
@@ -641,7 +662,7 @@ class TapColorApp {
             pieces: normalizedDefVar.pieces,
             desc: entry.desc,
             defaultVariantId: normalizedDefVar.id,
-            selectedVariantId: normalizedDefVar.id,
+            selectedVariantId: preservedVariant,
             originalAsset: entry.originalAsset,
             thumbnailUrl: normalizedDefVar.thumbnailUrl,
             variants,
@@ -659,8 +680,13 @@ class TapColorApp {
             jsonFile: v.jsonFile || `assets/converted/${v.id}.json`,
           }));
           const pbnVar = variants[0];
+          const itemId = `${entry.key}_pbn`;
+          const prevSelected = prevSelectedVariants.get(itemId);
+          const preservedVariant = prevSelected && variants.some(v => v.id === prevSelected)
+            ? prevSelected
+            : pbnVar.id;
           dynamicMeta.push({
-            id: `${entry.key}_pbn`,
+            id: itemId,
             title: entry.title,
             artist: entry.artist,
             category: 'classic',
@@ -668,7 +694,7 @@ class TapColorApp {
             pieces: pbnVar.pieces,
             desc: entry.desc,
             defaultVariantId: pbnVar.id,
-            selectedVariantId: pbnVar.id,
+            selectedVariantId: preservedVariant,
             originalAsset: entry.pbnAsset || entry.originalAsset,
             thumbnailUrl: pbnVar.thumbnailUrl,
             variants,
@@ -679,9 +705,91 @@ class TapColorApp {
       if (dynamicMeta.length > 0) {
         this.artworksMeta = dynamicMeta;
       }
+
+      const newBaseKeys = new Set();
+      for (const item of dynamicMeta) {
+        if (!prevIds.has(item.id)) {
+          newBaseKeys.add(item.id.replace(/_(diamond|pbn)$/, ''));
+        }
+      }
+      const changed = prevSig !== catalogSig(this.artworksMeta);
+      return {
+        ok: true,
+        changed,
+        addedCount: newBaseKeys.size,
+        totalCount: this.artworksMeta.length,
+      };
     } catch (e) {
       console.warn('Could not load manifest.json, using fallback catalog:', e);
+      return { ok: false, changed: false, addedCount: 0, totalCount: this.artworksMeta.length };
     }
+  }
+
+  showGalleryRefreshStatus(message, durationMs = 4000) {
+    const el = document.getElementById('gallery-refresh-status');
+    if (!el) return;
+    el.textContent = message;
+    el.classList.remove('hidden');
+    if (this._galleryRefreshStatusTimer) {
+      clearTimeout(this._galleryRefreshStatusTimer);
+    }
+    this._galleryRefreshStatusTimer = setTimeout(() => {
+      el.classList.add('hidden');
+      this._galleryRefreshStatusTimer = null;
+    }, durationMs);
+  }
+
+  async refreshCatalog({ manual = false, minIntervalMs = 120000 } = {}) {
+    if (!manual) {
+      if (this.isOffline || !navigator.onLine) return { skipped: true };
+      if (Date.now() - this._lastManifestCheckAt < minIntervalMs) return { skipped: true };
+    } else if (this.isOffline || !navigator.onLine) {
+      this.showGalleryRefreshStatus("You're offline — reconnect to check for new pictures.");
+      return { ok: false, offline: true };
+    }
+
+    if (this._manifestRefreshInFlight) {
+      return this._manifestRefreshInFlight;
+    }
+
+    const btn = manual ? document.getElementById('btn-refresh-gallery') : null;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add('is-spinning');
+    }
+
+    const run = (async () => {
+      try {
+        const result = await this.loadManifestMeta({ bypassHttpCache: true });
+        if (result.ok && result.changed) {
+          await this.refreshOfflineCacheIndex();
+          if (this.galleryPopulated) {
+            this.populateGalleryModal();
+          }
+          this.showGalleryRefreshStatus(
+            result.addedCount > 0
+              ? `${result.addedCount} new ${result.addedCount === 1 ? 'picture' : 'pictures'} added!`
+              : 'Pictures updated!'
+          );
+        } else if (manual) {
+          this.showGalleryRefreshStatus(
+            result.ok
+              ? 'All caught up — no new pictures yet.'
+              : "Couldn't check for new pictures. Please try again."
+          );
+        }
+        return result;
+      } finally {
+        this._manifestRefreshInFlight = null;
+        if (btn) {
+          btn.disabled = false;
+          btn.classList.remove('is-spinning');
+        }
+      }
+    })();
+
+    this._manifestRefreshInFlight = run;
+    return run;
   }
 
   findCatalogArtwork(artId, variantId = null) {
@@ -1158,6 +1266,11 @@ class TapColorApp {
       } else {
         this.updateGalleryOfflineStates();
       }
+      this.refreshCatalog({ manual: false }).catch(() => {});
+    });
+
+    document.getElementById('btn-refresh-gallery')?.addEventListener('click', () => {
+      this.refreshCatalog({ manual: true });
     });
 
     document.getElementById('btn-close-gallery')?.addEventListener('click', () => {
@@ -1176,6 +1289,8 @@ class TapColorApp {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
         this.flushAutosave();
+      } else if (document.visibilityState === 'visible') {
+        this.refreshCatalog({ manual: false }).catch(() => {});
       }
     });
 
@@ -2552,6 +2667,9 @@ class TapColorApp {
       this.updateOfflineBannerUI();
       await this.refreshOfflineCacheIndex();
       this.updateGalleryOfflineStates();
+      if (!this.isOffline) {
+        this.refreshCatalog({ manual: false, minIntervalMs: 15000 }).catch(() => {});
+      }
     };
     window.addEventListener('online', sync);
     window.addEventListener('offline', sync);
