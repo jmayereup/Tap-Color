@@ -67,6 +67,44 @@ Open your browser at `http://localhost:5173` (or `http://localhost:8080`).
 
 ---
 
+## ☁️ Cloudflare R2 Assets & Deployment
+
+Source artwork originals (`public/assets/paint_by_number` and `public/assets/diamond_art_only`) and optional CDN-hosted build assets can be synced with Cloudflare R2 using `scripts/r2_assets.py` (Python standard library only, no extra packages required).
+
+### 1. Configure `.env`
+Copy `.env.example` to `.env` and fill in your R2 credentials:
+```bash
+cp .env.example .env
+```
+
+Required for R2 sync (`ACCESS_KEY_ID` / `R2_ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` / `R2_SECRET_ACCESS_KEY`, `ENDPOINT` / `R2_ENDPOINT`):
+- `ACCESS_KEY_ID`
+- `SECRET_ACCESS_KEY`
+- `ENDPOINT`
+
+Optional overrides:
+- `R2_BUCKET` (default: `tj-color`)
+- `R2_PREFIX` (default: `assets` — source artwork prefix)
+- `R2_CDN_PREFIX` (default: `cdn/assets` — built `dist/assets` CDN prefix)
+- `VITE_ASSETS_CDN_URL` (public R2/CDN base URL used by Vite when serving assets from CDN)
+
+### 2. Sync Artwork with R2
+```bash
+npm run assets:pull       # Download source artwork originals from R2 to public/assets/
+npm run assets:push       # Upload local source artwork originals to R2
+npm run assets:push-dist  # Upload built dist/assets/ to the R2 CDN prefix
+npm run assets:status     # Show local vs. R2 sync status
+```
+
+### 3. Build & Deploy to Cloudflare Pages
+```bash
+npm run build   # Converts artwork, compiles WASM, builds Vite bundle, shrinks dist thumbnails
+npm run deploy  # Runs build and deploys dist/ via `npx wrangler pages deploy dist`
+```
+*(Requires Python 3 with `Pillow` or `PyGObject` + `PyCairo` for artwork conversion, and Wrangler authentication via `npx wrangler login` or Cloudflare API token env vars.)*
+
+---
+
 ## 🌟 Game Features
 
 - **Blazing Fast WebAssembly Engine**: Point-in-polygon raycasting, camera transformation matrices, particle animations, and canvas rendering written in pure Rust.
