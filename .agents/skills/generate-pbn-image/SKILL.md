@@ -10,17 +10,17 @@ description: >-
 
 # Generating Paint-by-Number-Friendly Images
 
-This skill guides generating source images tailored to Tap Color's build-time Paint-by-Number pipeline (`scripts/convert_artworks.py` → `scripts/convert_pbn.mjs`) using [generate_pbn_image.py](./scripts/generate_pbn_image.py), so every asset placed in `public/assets/paint_by_number/` converts cleanly with crisp ink outlines, well-sized tap regions, and a clean palette.
+This skill guides generating source images tailored to Tap Color's build-time Paint-by-Number pipeline (`scripts/convert_artworks.py` → `scripts/convert_pbn.rs` / `convert_pbn_bin`, with `scripts/convert_pbn.mjs` fallback) using [generate_pbn_image.py](./scripts/generate_pbn_image.py), so every asset placed in `public/assets/paint_by_number/` converts cleanly with crisp ink outlines, well-sized tap regions, and a clean palette.
 
 ---
 
 ## 1. Converter Constraints (Why Images Fail)
 
-During `npm run build` (`npm run build:assets`), `scripts/convert_artworks.py` discovers every image in `public/assets/paint_by_number/`, auto-trims white borders, frames it into `800×800` (with a `24px` margin), and converts it via `scripts/convert_pbn.mjs`:
+During `npm run build` (`npm run build:assets`), `scripts/convert_artworks.py` discovers every image in `public/assets/paint_by_number/`, auto-trims white borders, frames it into `1600×1600` (with a `48px` margin, mapped to `800×800` world coordinates), and converts it via `scripts/convert_pbn_bin` (or `scripts/convert_pbn.mjs`):
 
 1. **Ink Linework Detection**:
-   - Solid ink: `lum < 58 && chroma < 45`; thin dark ridges: `lum < 112 && chroma < 72` with `localMean - lum > 28`. Regions expand up to `UNDER_INK_PX = 3` pixels behind detected ink.
-   - **Implication**: Outlines **must** be solid dark charcoal/black (`#000000`–`#282828`) and thick enough to survive resizing to `800×800`. Colored outlines (blue, brown, pastel) are not detected as ink and break region boundaries.
+   - Solid ink: `lum < 26 && chroma < 18`; dark outlines: `lum < 58 && chroma < 45` with `localMean - lum > 16`. (Medium-tone ridge detection is disabled so pastel/colored strokes don't produce hollow/speckled artifacts and instead fall back cleanly to vector polygon borders.) Regions expand up to `UNDER_INK_PX = 3` world pixels behind detected ink.
+   - **Implication**: Outlines **must** be solid dark ink (`#000000`–`#282828`) and thick enough to survive conversion. Artisanal dark tones like **warm espresso-charcoal (`#241D1A`)** or **deep navy (`#18202C`)** extract cleanly and are gentler on the eyes than `#000000`. Medium/light colored outlines (pastel gray, antique gold, cream) are not extracted into `_lines.png`.
 2. **Auto-Trim & Exterior White Background Flood-Fill**:
    - `load_framed_rgb_grid` checks all 4 corners for near-white (`RGB > 240`) to auto-crop margins; `convert_pbn.mjs` then 4-connected flood-fills from all four edges through near-white pixels (`RGB > 235`) to strip the exterior background.
    - **Implication**: The outer background must be **pure solid white (`#FFFFFF`)** across all four edges and corners, with no frame/border, and the subject's outer perimeter must have **fully closed black ink outlines**. Any gap lets the white flood-fill leak inside; any off-white tint (`≤ 235`) turns the background into a giant paintable region.
@@ -53,6 +53,13 @@ Choose a difficulty tier based on the user's request; **default to `medium`** wh
 
 [generate_pbn_image.py](./scripts/generate_pbn_image.py) is the single source of truth for the base prompt and tier modifiers. It uses **positive framing** and asks for a **fully colored, unnumbered, text-free flat vector coloring-book illustration**—combining `"coloring-book"` (for thick, closed black ink outlines on every element including clouds and water) with `"flat vector"` (for clean solid fills without paper/crayon texture), while avoiding the literal phrase `"paint-by-number"` so models don't bake printed numbers (`1, 2, 3...`) or a color legend bar into `_lines.png`. Tap Color renders region numbers dynamically at runtime.
 
+### Style Presets (`--style`)
+- **`default`**: Classic coloring-book flat vector style with pure black (`#000000`) outlines and vibrant flat fills.
+- **`heirloom-quilt`**: Cozy American patchwork, folk-art appliqué, and Scandinavian textile aesthetic incorporating three artisanal design tweaks:
+  1. **Warm non-black outlines (`#241D1A`)**: Deep espresso-charcoal ink that passes ink extraction cleanly while feeling softer than `#000000`.
+  2. **Curated muted-warm palette**: Anchored in sage green, dusty rose, warm ochre, French blue, terracotta, warm cream, soft linen beige, and muted slate blue.
+  3. **Generous "breathing room" shapes**: Broad patchwork blocks and chunky appliqué motifs with zero fabric weave texture or stitch dashes (preventing `COLOR_JUMP_SQ` fragmentation).
+
 ### Subject Simplification Tips
 - **Reaching Medium/Hard region counts cleanly**: Describe **structured sub-regions** (e.g., roof shingles, stone blocks, layered flower petals, scalloped tree canopies, terraced hills, stylized clouds, and ink-bordered shadow/highlight blocks) rather than fine textures.
 - **Animals (fur/feathers)**: Describe *"chunky, ink-bordered cel-shaded color blocks for fur/plumage"* instead of *"fluffy detailed fur strands"*.
@@ -70,13 +77,14 @@ Choose a difficulty tier based on the user's request; **default to `medium`** wh
    ```
    - **Common flags**:
      - `--tier easy|medium|hard` (default: `medium`)
+     - `--style default|heirloom-quilt` (default: `default`)
      - `--extra "<adjustments>"` to append targeted fixes on retries (e.g., thicker outlines or simpler background)
      - `--raw-prompt "<full prompt>"` to bypass the built-in template
      - `--dry-run` to preview the resolved prompt without calling OpenRouter
      - `--verify` to immediately run `scripts/convert_artworks.py <key>` and check region/color counts against the tier target (combine with `--pbn-only` when iterating on an existing key)
      - `--tags "<tag1,tag2>"` to assign gallery category tags (e.g., `--tags "christian,stained-glass"`) when running `--verify`
      - `--model <provider/model>` (defaults to `meta/muse-image`; note that `/api/v1/images/generations` only supports dedicated image models, not chat-modality image models)
-   - **Batch generation** (for themed sets): pass `--batch <jobs.json|jobs.jsonl>` (each entry: `{"key", "subject", "tier"?, "extra"?, "model"?, "tags"?}`) with `--jobs 3` (generation runs concurrently; `--verify` runs sequentially so `manifest.json` never races).
+   - **Batch generation** (for themed sets): pass `--batch <jobs.json|jobs.jsonl>` (each entry: `{"key", "subject", "tier"?, "style"?, "extra"?, "model"?, "tags"?}`) with `--jobs 3` (generation runs concurrently; `--verify` runs sequentially so `manifest.json` never races).
 2. **Visually inspect** the saved image by opening it with `read_file`:
    - Pure `#FFFFFF` outer background across all 4 edges/corners with generous margin and no border/frame.
    - Continuous, closed black ink outlines with no gaps (especially around white/light elements like snow, clouds, or white petals).
@@ -101,7 +109,7 @@ python3 scripts/convert_artworks.py <key>
 Inspect the terminal output and open the converted previews in `public/assets/converted/` using `read_file`:
 - **Region & Color Counts**: Check against the tier table in Section 2. Flag `regions > 550` or `colors == 26` on Easy/Medium.
 - **Line Art (`public/assets/converted/<key>_pbn_lines.png`)**: Verify outlines are crisp, dark, and continuous with no broken edges.
-- **Thumbnail (`public/assets/converted/<key>_pbn_thumb.png`)**: Verify clean centering, balanced colors, and zero white background bleed into interior shapes.
+- **Color Reference (`public/assets/converted/<key>_pbn_color.jpg`)**: Verify clean centering, balanced colors, and zero white background bleed into interior shapes.
 
 ### Step 4: Troubleshooting Failed Conversions
 

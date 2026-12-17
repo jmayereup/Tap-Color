@@ -28,40 +28,8 @@ def rgb_to_hex(r, g, b):
 def get_luminance(r, g, b):
     return 0.299 * r + 0.587 * g + 0.114 * b
 
-def load_framed_rgb_grid(img_path, target_size):
-    """Loads an image, composites transparency onto white, trims uniform borders, and frames into target_size x target_size."""
-    if HAS_PIL:
-        raw_im = ImageOps.exif_transpose(Image.open(img_path))
-        if raw_im.mode in ('RGBA', 'LA') or (raw_im.mode == 'P' and 'transparency' in raw_im.info):
-            rgba = raw_im.convert('RGBA')
-            bg = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
-            im = Image.alpha_composite(bg, rgba).convert('RGB')
-        else:
-            im = raw_im.convert('RGB')
-        w, h = im.size
-        sample = im.resize((200, 200), Image.Resampling.BOX)
-        spix = sample.load()
-        def get_sp(x, y):
-            return spix[x, y]
-    else:
-        pb = GdkPixbuf.Pixbuf.new_from_file(img_path)
-        pb = pb.apply_embedded_orientation()
-        w, h = pb.get_width(), pb.get_height()
-        samp = pb.scale_simple(200, 200, GdkPixbuf.InterpType.BILINEAR)
-        sdata = samp.get_pixels()
-        srs = samp.get_rowstride()
-        sch = samp.get_n_channels()
-        def get_sp(x, y):
-            i = y * srs + x * sch
-            if sch >= 4:
-                a = sdata[i + 3] / 255.0
-                return (
-                    int(sdata[i] * a + 255 * (1.0 - a)),
-                    int(sdata[i + 1] * a + 255 * (1.0 - a)),
-                    int(sdata[i + 2] * a + 255 * (1.0 - a)),
-                )
-            return (sdata[i], sdata[i + 1], sdata[i + 2])
-
+def _compute_framed_crop_box(w, h, get_sp):
+    """Computes auto-trim crop box (sx, sy, sw, sh) from a 200x200 sample."""
     def is_bg(c):
         return c[0] > 240 and c[1] > 240 and c[2] > 240
 
@@ -87,6 +55,62 @@ def load_framed_rgb_grid(img_path, target_size):
             sy = max(0, int(ry0 - pad_y))
             sw = min(w - sx, int(cw + pad_x * 2))
             sh = min(h - sy, int(ch + pad_y * 2))
+    return sx, sy, sw, sh
+
+
+def _load_framed_pil_image(img_path, target_size, pad=0):
+    """Loads, trims, and frames an image onto a white RGB PIL canvas using C-level ops."""
+    raw_im = ImageOps.exif_transpose(Image.open(img_path))
+    if raw_im.mode in ('RGBA', 'LA') or (raw_im.mode == 'P' and 'transparency' in raw_im.info):
+        rgba = raw_im.convert('RGBA')
+        bg = Image.new('RGBA', rgba.size, (255, 255, 255, 255))
+        im = Image.alpha_composite(bg, rgba).convert('RGB')
+    else:
+        im = raw_im.convert('RGB')
+    w, h = im.size
+    sample = im.resize((200, 200), Image.Resampling.BOX)
+    spix = sample.load()
+    sx, sy, sw, sh = _compute_framed_crop_box(w, h, lambda x, y: spix[x, y])
+
+    scale = min(target_size / sw, target_size / sh)
+    dw = max(1, int(round(sw * scale)))
+    dh = max(1, int(round(sh * scale)))
+    dx = (target_size - dw) // 2
+    dy = (target_size - dh) // 2
+
+    cropped = im.crop((sx, sy, sx + sw, sy + sh))
+    resized = cropped.resize((dw, dh), Image.Resampling.LANCZOS)
+    canvas_size = target_size + pad * 2
+    canvas = Image.new('RGB', (canvas_size, canvas_size), (255, 255, 255))
+    canvas.paste(resized, (pad + dx, pad + dy))
+    return canvas
+
+
+def load_framed_rgb_grid(img_path, target_size):
+    """Loads an image, composites transparency onto white, trims uniform borders, and frames into target_size x target_size."""
+    if HAS_PIL:
+        return list(_load_framed_pil_image(img_path, target_size, pad=0).getdata())
+
+    pb = GdkPixbuf.Pixbuf.new_from_file(img_path)
+    pb = pb.apply_embedded_orientation()
+    w, h = pb.get_width(), pb.get_height()
+    samp = pb.scale_simple(200, 200, GdkPixbuf.InterpType.BILINEAR)
+    sdata = samp.get_pixels()
+    srs = samp.get_rowstride()
+    sch = samp.get_n_channels()
+
+    def get_sp(x, y):
+        i = y * srs + x * sch
+        if sch >= 4:
+            a = sdata[i + 3] / 255.0
+            return (
+                int(sdata[i] * a + 255 * (1.0 - a)),
+                int(sdata[i + 1] * a + 255 * (1.0 - a)),
+                int(sdata[i + 2] * a + 255 * (1.0 - a)),
+            )
+        return (sdata[i], sdata[i + 1], sdata[i + 2])
+
+    sx, sy, sw, sh = _compute_framed_crop_box(w, h, get_sp)
 
     scale = min(target_size / sw, target_size / sh)
     dw = max(1, int(round(sw * scale)))
@@ -95,35 +119,25 @@ def load_framed_rgb_grid(img_path, target_size):
     dy = (target_size - dh) // 2
 
     grid_rgb = [(255, 255, 255)] * (target_size * target_size)
-
-    if HAS_PIL:
-        cropped = im.crop((sx, sy, sx + sw, sy + sh))
-        resized = cropped.resize((dw, dh), Image.Resampling.LANCZOS)
-        rpix = resized.load()
-        for y in range(dh):
-            dst_off = (y + dy) * target_size + dx
-            for x in range(dw):
-                grid_rgb[dst_off + x] = rpix[x, y]
-    else:
-        cropped = pb.new_subpixbuf(sx, sy, sw, sh)
-        resized = cropped.scale_simple(dw, dh, GdkPixbuf.InterpType.HYPER)
-        rdata = resized.get_pixels()
-        rrs = resized.get_rowstride()
-        rch = resized.get_n_channels()
-        for y in range(dh):
-            row_off = y * rrs
-            dst_off = (y + dy) * target_size + dx
-            for x in range(dw):
-                pi = row_off + x * rch
-                if rch >= 4:
-                    a = rdata[pi + 3] / 255.0
-                    grid_rgb[dst_off + x] = (
-                        int(rdata[pi] * a + 255 * (1.0 - a)),
-                        int(rdata[pi + 1] * a + 255 * (1.0 - a)),
-                        int(rdata[pi + 2] * a + 255 * (1.0 - a)),
-                    )
-                else:
-                    grid_rgb[dst_off + x] = (rdata[pi], rdata[pi+1], rdata[pi+2])
+    cropped = pb.new_subpixbuf(sx, sy, sw, sh)
+    resized = cropped.scale_simple(dw, dh, GdkPixbuf.InterpType.HYPER)
+    rdata = resized.get_pixels()
+    rrs = resized.get_rowstride()
+    rch = resized.get_n_channels()
+    for y in range(dh):
+        row_off = y * rrs
+        dst_off = (y + dy) * target_size + dx
+        for x in range(dw):
+            pi = row_off + x * rch
+            if rch >= 4:
+                a = rdata[pi + 3] / 255.0
+                grid_rgb[dst_off + x] = (
+                    int(rdata[pi] * a + 255 * (1.0 - a)),
+                    int(rdata[pi + 1] * a + 255 * (1.0 - a)),
+                    int(rdata[pi + 2] * a + 255 * (1.0 - a)),
+                )
+            else:
+                grid_rgb[dst_off + x] = (rdata[pi], rdata[pi+1], rdata[pi+2])
 
     return grid_rgb
 
@@ -723,25 +737,39 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
     pad = 48
     world_w = 800
     inner_w = W - pad * 2
-    inner_rgb = load_framed_rgb_grid(img_path, inner_w)
+    if HAS_PIL:
+        # Place framed artwork inside 1600x1600 white canvas with 48px margin using C-level PIL ops
+        canvas_rgb = _load_framed_pil_image(img_path, inner_w, pad=pad)
+        canvas_rgb.save(color_jpg_path, 'JPEG', quality=90, optimize=True)
+        buf = canvas_rgb.convert('RGBA').tobytes()
+    else:
+        inner_rgb = load_framed_rgb_grid(img_path, inner_w)
 
-    # Place framed artwork inside 1600x1600 white canvas with 48px margin (2x supersampled for crisp zoom)
-    buf = bytearray([255] * (W * W * 4))
-    for y in range(inner_w):
-        src_row = y * inner_w
-        dst_row = (y + pad) * W + pad
-        for x in range(inner_w):
-            r, g, b = inner_rgb[src_row + x]
-            o = (dst_row + x) * 4
-            buf[o] = r
-            buf[o + 1] = g
-            buf[o + 2] = b
-            buf[o + 3] = 255
+        # Place framed artwork inside 1600x1600 white canvas with 48px margin (2x supersampled for crisp zoom)
+        buf = bytearray([255] * (W * W * 4))
+        for y in range(inner_w):
+            src_row = y * inner_w
+            dst_row = (y + pad) * W + pad
+            for x in range(inner_w):
+                r, g, b = inner_rgb[src_row + x]
+                o = (dst_row + x) * 4
+                buf[o] = r
+                buf[o + 1] = g
+                buf[o + 2] = b
+                buf[o + 3] = 255
 
-    save_rgba_to_jpeg(buf, W, W, color_jpg_path, quality=90)
+        save_rgba_to_jpeg(buf, W, W, color_jpg_path, quality=90)
 
     base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     pbn_script = os.path.join(base_dir, "scripts", "convert_pbn.mjs")
+    pbn_bin = os.path.join(base_dir, "scripts", "convert_pbn_bin")
+    pbn_rs = os.path.join(base_dir, "scripts", "convert_pbn.rs")
+    use_rust_bin = (
+        os.path.isfile(pbn_bin)
+        and os.access(pbn_bin, os.X_OK)
+        and (not os.path.isfile(pbn_rs) or os.path.getmtime(pbn_bin) >= os.path.getmtime(pbn_rs))
+    )
+    pbn_cmd = [pbn_bin] if use_rust_bin else ["node", pbn_script]
 
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         raw_bin_path = tf.name
@@ -751,7 +779,7 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
 
     try:
         subprocess.run(
-            ["node", pbn_script, raw_bin_path, str(W), output_id, title, artist, json_path, lines_bin_path, line_art_url, str(world_w), color_art_url],
+            pbn_cmd + [raw_bin_path, str(W), output_id, title, artist, json_path, lines_bin_path, line_art_url, str(world_w), color_art_url],
             check=True,
             cwd=base_dir,
         )

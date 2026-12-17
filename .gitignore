@@ -1,6 +1,7 @@
 # Rust / Cargo
 target/
 **/*.rs.bk
+scripts/convert_pbn_bin
 
 # WebAssembly & wasm-pack build output
 pkg/

@@ -109,7 +109,7 @@ for (let y = 0; y < H; y++) {
     // Flat dark-colored fills (dark brown hair/shadows, dark teal hills, hooves) have localMean - lv ≈ 0 so they stay paintable!
     const isSolidDarkInk = lv < 26 && ch < 18;
     const isDarkOutline = lv < 58 && ch < 45 && (localMean - lv) > 16;
-    const isThinDarkRidge = lv < 112 && ch < 72 && (localMean - lv) > 28;
+    const isThinDarkRidge = false;
 
     if (isSolidDarkInk || isDarkOutline || isThinDarkRidge) {
       coreInk[i] = 1;

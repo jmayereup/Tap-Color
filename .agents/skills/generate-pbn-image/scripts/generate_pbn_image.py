@@ -28,6 +28,8 @@ TIER_TARGETS = {
     "hard": {"regions": (300, 500), "colors": (18, 26)},
 }
 
+STYLE_PRESETS = ("default", "heirloom-quilt")
+
 # Positive-framed modifiers (avoids pink-elephant negative keywords on endpoints without negative_prompt).
 DIFFICULTY_MODIFIERS = {
     "easy": (
@@ -77,9 +79,22 @@ def load_api_key() -> str:
     raise RuntimeError("OPENROUTER_API_KEY not found in environment or .env")
 
 
-def build_prompt(subject: str, tier: str, extra: str = "", raw_prompt: str = "") -> str:
+def build_prompt(subject: str, tier: str, extra: str = "", raw_prompt: str = "", style: str = "default") -> str:
     if raw_prompt.strip():
         return raw_prompt.strip()
+    if style == "heirloom-quilt":
+        parts = [
+            subject.strip(),
+            "heirloom quilt and Scandinavian folk-art appliqué flat vector coloring-book illustration",
+            "thick uniform deep warm espresso-charcoal ink outlines (#241D1A) instead of pure black with every single shape and outer silhouette completely closed and continuous",
+            "curated muted-warm heirloom textile palette of 14 to 18 flat solid colors anchored in sage green, dusty rose, warm ochre, French blue, terracotta, warm cream, soft linen beige, and muted slate blue",
+            "generous broad easy-to-tap shapes with comfortable breathing room, strictly flat solid color fills with zero fabric weave texture, zero stitch marks, zero gradients, zero soft shading, and zero tiny speckles",
+            "completely unnumbered and text-free illustration with no printed numbers, no labels, and no color legend",
+            "unframed floating composition centered with generous pure solid white (#FFFFFF) margin on all four edges and corners",
+        ]
+        if extra.strip():
+            parts.append(extra.strip())
+        return ", ".join(parts) + "."
     modifier = DIFFICULTY_MODIFIERS[tier]
     parts = [
         subject.strip(),
@@ -145,12 +160,13 @@ def generate_image(
     out_dir: Path = DEFAULT_OUT_DIR,
     extra: str = "",
     raw_prompt: str = "",
+    style: str = "default",
     dry_run: bool = False,
 ) -> Path | None:
     validate_key(key)
-    prompt = build_prompt(subject, tier, extra=extra, raw_prompt=raw_prompt)
+    prompt = build_prompt(subject, tier, extra=extra, raw_prompt=raw_prompt, style=style)
     if dry_run:
-        print(f"[DRY RUN] key={key} tier={tier} model={model}")
+        print(f"[DRY RUN] key={key} tier={tier} style={style} model={model}")
         print(f"  out_dir: {out_dir}")
         print(f"  prompt:  {prompt}")
         return None
@@ -238,7 +254,7 @@ def verify_key(key: str, tier: str, pbn_only: bool = False, tags: str = "") -> N
         print(f"  - {w}")
 
 
-def load_batch_items(batch_path: Path, default_tier: str, default_model: str) -> list[dict]:
+def load_batch_items(batch_path: Path, default_tier: str, default_model: str, default_style: str = "default") -> list[dict]:
     text = batch_path.read_text(encoding="utf-8").strip()
     if not text:
         raise ValueError(f"Batch file {batch_path} is empty.")
@@ -254,6 +270,9 @@ def load_batch_items(batch_path: Path, default_tier: str, default_model: str) ->
         tier = item.get("tier", default_tier)
         if tier not in DIFFICULTY_MODIFIERS:
             raise ValueError(f"Batch item #{idx} has invalid tier {tier!r}.")
+        style = item.get("style", default_style)
+        if style not in STYLE_PRESETS:
+            raise ValueError(f"Batch item #{idx} has invalid style {style!r}.")
         raw_tags = item.get("tags", "")
         if isinstance(raw_tags, list):
             raw_tags = ",".join(str(t).strip() for t in raw_tags if str(t).strip())
@@ -261,6 +280,7 @@ def load_batch_items(batch_path: Path, default_tier: str, default_model: str) ->
             "key": validate_key(item["key"]),
             "subject": item.get("subject", ""),
             "tier": tier,
+            "style": style,
             "model": item.get("model", default_model),
             "extra": item.get("extra", ""),
             "raw_prompt": item.get("raw_prompt", ""),
@@ -281,6 +301,12 @@ def main() -> None:
         default="medium",
         help="Difficulty tier (default: medium)",
     )
+    parser.add_argument(
+        "--style",
+        choices=list(STYLE_PRESETS),
+        default="default",
+        help="Style preset (default: default; 'heirloom-quilt' uses warm espresso-charcoal outlines and muted-warm palettes)",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"OpenRouter image model (default: {DEFAULT_MODEL})")
     parser.add_argument("--extra", default="", help="Additional comma-separated prompt instructions appended to the template")
     parser.add_argument("--raw-prompt", default="", help="Use this exact prompt instead of the built-in template")
@@ -294,7 +320,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.batch:
-        items = load_batch_items(args.batch, args.tier, args.model)
+        items = load_batch_items(args.batch, args.tier, args.model, args.style)
         if args.dry_run:
             for item in items:
                 generate_image(
@@ -305,6 +331,7 @@ def main() -> None:
                     out_dir=args.out_dir,
                     extra=item["extra"],
                     raw_prompt=item["raw_prompt"],
+                    style=item["style"],
                     dry_run=True,
                 )
             return
@@ -322,6 +349,7 @@ def main() -> None:
                     args.out_dir,
                     item["extra"],
                     item["raw_prompt"],
+                    item["style"],
                     False,
                 ): item
                 for item in items
@@ -358,6 +386,7 @@ def main() -> None:
         out_dir=args.out_dir,
         extra=args.extra,
         raw_prompt=args.raw_prompt,
+        style=args.style,
         dry_run=args.dry_run,
     )
     if out_path is not None:
