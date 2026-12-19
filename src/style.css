@@ -293,6 +293,28 @@ body {
   flex-shrink: 0;
 }
 
+.hint-color-swatch {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(15, 23, 42, 0.22);
+  vertical-align: middle;
+  background-color: #2563EB;
+}
+
+.hint-color-swatch[data-color="blue"] {
+  background-color: #2563EB;
+}
+
+.hint-color-swatch[data-color="green"] {
+  background-color: #16A34A;
+}
+
+.hint-color-swatch[data-color="gray"] {
+  background-color: #64748B;
+}
+
 .more-menu-divider {
   height: 1px;
   background: var(--border-subtle);

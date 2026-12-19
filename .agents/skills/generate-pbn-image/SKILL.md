@@ -83,7 +83,7 @@ Choose a difficulty tier based on the user's request; **default to `medium`** wh
      - `--dry-run` to preview the resolved prompt without calling OpenRouter
      - `--verify` to immediately run `scripts/convert_artworks.py <key>` and check region/color counts against the tier target (combine with `--pbn-only` when iterating on an existing key)
      - `--tags "<tag1,tag2>"` to assign gallery category tags (e.g., `--tags "christian,stained-glass"`) when running `--verify`
-     - `--model <provider/model>` (defaults to `meta/muse-image`; note that `/api/v1/images/generations` only supports dedicated image models, not chat-modality image models)
+     - `--model <provider/model>` (defaults to `meta/muse-image-2`; note that `/api/v1/images/generations` only supports dedicated image models, not chat-modality image models)
    - **Batch generation** (for themed sets): pass `--batch <jobs.json|jobs.jsonl>` (each entry: `{"key", "subject", "tier"?, "style"?, "extra"?, "model"?, "tags"?}`) with `--jobs 3` (generation runs concurrently; `--verify` runs sequentially so `manifest.json` never races).
 2. **Visually inspect** the saved image by opening it with `read_file`:
    - Pure `#FFFFFF` outer background across all 4 edges/corners with generous margin and no border/frame.

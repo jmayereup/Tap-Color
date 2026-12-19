@@ -242,6 +242,13 @@ class TapColorApp {
     this.dragDistance = 0;
     this.toolMode = 'pen'; // 'pen', 'erase', or 'pan'
     this.highlightMatching = false; // Matching tiles are not highlighted by default
+    this.hintColor = 'blue';
+    try {
+      const savedHintColor = localStorage.getItem('tap_color_hint_color');
+      if (savedHintColor === 'blue' || savedHintColor === 'green' || savedHintColor === 'gray') {
+        this.hintColor = savedHintColor;
+      }
+    } catch (_) {}
     this.currentArtworkId = 'fluffy_cow_pbn';
     this.activeNumber = 1;
     this.activeCategory = 'classic'; // 'classic', 'diamond', 'saved', 'custom'
@@ -1001,6 +1008,7 @@ class TapColorApp {
       } else {
         this.controller = new FallbackJsController(this.canvas, this.currentArtworkId);
       }
+      this.applyHintColor(this.hintColor, false);
 
       const userSelectedEarly = this.loadGeneration > 0;
       if (this._resolveControllerReady) {
@@ -1206,6 +1214,13 @@ class TapColorApp {
       if (btnOutline) btnOutline.classList.toggle('active', visible);
       if (labelOutline) labelOutline.textContent = visible ? 'On' : 'Off';
       closeMoreMenu();
+    });
+
+    // Fill hint color switcher (cycles Blue -> Green -> Gray -> Blue)
+    document.getElementById('btn-hint-color')?.addEventListener('click', () => {
+      const order = ['blue', 'green', 'gray'];
+      const nextIdx = (order.indexOf(this.hintColor) + 1) % order.length;
+      this.applyHintColor(order[nextIdx], true);
     });
 
     // Magic wand fill current
@@ -2289,6 +2304,24 @@ class TapColorApp {
 
   triggerHint() {
     this.toggleHintHighlights();
+  }
+
+  applyHintColor(color, persist = true) {
+    const normalized = (color === 'green' || color === 'gray') ? color : 'blue';
+    this.hintColor = normalized;
+    if (persist) {
+      try {
+        localStorage.setItem('tap_color_hint_color', normalized);
+      } catch (_) {}
+    }
+    const labels = { blue: 'Blue', green: 'Green', gray: 'Gray' };
+    const labelEl = document.getElementById('label-hint-color');
+    const swatchEl = document.getElementById('hint-color-swatch');
+    if (labelEl) labelEl.textContent = labels[normalized];
+    if (swatchEl) swatchEl.dataset.color = normalized;
+    if (this.controller && typeof this.controller.set_hatch_color === 'function') {
+      this.controller.set_hatch_color(normalized);
+    }
   }
 
   toggleHintHighlights() {
@@ -5321,6 +5354,8 @@ class FallbackJsController {
     this.pulsePhase = 0;
     this.lastTime = 0;
     this.highlightMatchingTiles = false;
+    this.hatchColor = 'blue';
+    this.hatchPattern = null;
     this.undoStack = [];
     this.dirty = true;
     this.viewportW = canvas ? (canvas.width / (window.devicePixelRatio || 1)) : 800;
@@ -5523,15 +5558,30 @@ class FallbackJsController {
     ctx.restore();
   }
 
+  set_hatch_color(color) {
+    const normalized = (color === 'green' || color === 'gray') ? color : 'blue';
+    if (this.hatchColor !== normalized) {
+      this.hatchColor = normalized;
+      this.hatchPattern = null;
+      this.dirty = true;
+    }
+  }
+
   ensureHatchPattern() {
     if (this.hatchPattern) return this.hatchPattern;
+    const presets = {
+      blue: { bg: '#DBEAFE', stroke: 'rgba(37, 99, 235, 0.48)' },
+      green: { bg: '#DCFCE7', stroke: 'rgba(22, 163, 74, 0.48)' },
+      gray: { bg: '#E8EEF5', stroke: 'rgba(100, 116, 139, 0.32)' },
+    };
+    const preset = presets[this.hatchColor] || presets.blue;
     const tile = document.createElement('canvas');
     tile.width = 10;
     tile.height = 10;
     const tctx = tile.getContext('2d');
-    tctx.fillStyle = '#E8EEF5';
+    tctx.fillStyle = preset.bg;
     tctx.fillRect(0, 0, 10, 10);
-    tctx.strokeStyle = 'rgba(100, 116, 139, 0.32)';
+    tctx.strokeStyle = preset.stroke;
     tctx.lineWidth = 1.6;
     tctx.beginPath();
     tctx.moveTo(-2, 12);
@@ -6071,7 +6121,8 @@ class FallbackJsController {
         if (isHinted) {
           this.ctx.fillStyle = `rgba(255, 215, 0, ${0.45 + pulse * 0.35})`;
         } else if (!isDiamond && isActiveNumber) {
-          this.ctx.fillStyle = hatchPat || '#E2E8F0';
+          const fallbackFills = { blue: '#BFDBFE', green: '#BBF7D0', gray: '#E2E8F0' };
+          this.ctx.fillStyle = hatchPat || fallbackFills[this.hatchColor] || '#BFDBFE';
         } else {
           this.ctx.fillStyle = isActiveTarget ? `rgba(99, 102, 241, ${0.16 + pulse * 0.12})` : '#F8FAFC';
         }

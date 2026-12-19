@@ -24,6 +24,7 @@ pub struct GameEngine {
     pub line_art_image: Option<HtmlImageElement>,
     pub color_art_image: Option<HtmlImageElement>,
     pub hatch_pattern: Option<CanvasPattern>,
+    pub hatch_color: String,
     pub undo_stack: Vec<Vec<usize>>,
     pub dirty: bool,
 }
@@ -53,6 +54,7 @@ impl GameEngine {
             line_art_image: None,
             color_art_image: None,
             hatch_pattern: None,
+            hatch_color: "blue".to_string(),
             undo_stack: Vec::new(),
             dirty: true,
         }
@@ -122,10 +124,28 @@ impl GameEngine {
         ctx.restore();
     }
 
+    pub fn set_hatch_color(&mut self, color: &str) {
+        let normalized = match color {
+            "green" => "green",
+            "gray" => "gray",
+            _ => "blue",
+        };
+        if self.hatch_color != normalized {
+            self.hatch_color = normalized.to_string();
+            self.hatch_pattern = None;
+            self.dirty = true;
+        }
+    }
+
     fn ensure_hatch_pattern(&mut self, ctx: &CanvasRenderingContext2d) {
         if self.hatch_pattern.is_some() {
             return;
         }
+        let (fill_bg, stroke_color) = match self.hatch_color.as_str() {
+            "green" => ("#DCFCE7", "rgba(22, 163, 74, 0.48)"),
+            "gray" => ("#E8EEF5", "rgba(100, 116, 139, 0.32)"),
+            _ => ("#DBEAFE", "rgba(37, 99, 235, 0.48)"),
+        };
         if let Some(window) = web_sys::window() {
             if let Some(document) = window.document() {
                 if let Ok(el) = document.create_element("canvas") {
@@ -134,9 +154,9 @@ impl GameEngine {
                         tile.set_height(10);
                         if let Ok(Some(tctx_obj)) = tile.get_context("2d") {
                             if let Ok(tctx) = tctx_obj.dyn_into::<CanvasRenderingContext2d>() {
-                                tctx.set_fill_style_str("#E8EEF5");
+                                tctx.set_fill_style_str(fill_bg);
                                 tctx.fill_rect(0.0, 0.0, 10.0, 10.0);
-                                tctx.set_stroke_style_str("rgba(100, 116, 139, 0.32)");
+                                tctx.set_stroke_style_str(stroke_color);
                                 tctx.set_line_width(1.6);
                                 tctx.begin_path();
                                 tctx.move_to(-2.0, 12.0);
@@ -1303,7 +1323,12 @@ impl GameEngine {
                             ctx.set_fill_style_canvas_pattern(pat);
                             ctx.fill_with_canvas_winding_rule(CanvasWindingRule::Evenodd);
                         } else {
-                            ctx.set_fill_style_str("#E2E8F0");
+                            let fallback_fill = match self.hatch_color.as_str() {
+                                "green" => "#BBF7D0",
+                                "gray" => "#E2E8F0",
+                                _ => "#BFDBFE",
+                            };
+                            ctx.set_fill_style_str(fallback_fill);
                             ctx.fill_with_canvas_winding_rule(CanvasWindingRule::Evenodd);
                         }
                         if is_active_target {

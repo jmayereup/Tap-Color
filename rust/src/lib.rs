@@ -154,6 +154,10 @@ impl GameController {
         self.engine.show_outlines
     }
 
+    pub fn set_hatch_color(&mut self, color: &str) {
+        self.engine.set_hatch_color(color);
+    }
+
     pub fn load_artwork(&mut self, artwork_id: &str) {
         self.engine.load_artwork_by_id(artwork_id);
         self.engine.fit_to_screen(self.viewport_w, self.viewport_h);

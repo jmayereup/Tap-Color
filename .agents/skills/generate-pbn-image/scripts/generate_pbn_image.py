@@ -18,7 +18,7 @@ DEFAULT_OUT_DIR = REPO_ROOT / "public" / "assets" / "paint_by_number"
 MANIFEST_PATH = REPO_ROOT / "public" / "assets" / "converted" / "manifest.json"
 CONVERT_SCRIPT = REPO_ROOT / "scripts" / "convert_artworks.py"
 ENV_PATH = REPO_ROOT / ".env"
-DEFAULT_MODEL = "meta/muse-image"
+DEFAULT_MODEL = "meta/muse-image-2"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 SNAKE_CASE_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*$")
 
