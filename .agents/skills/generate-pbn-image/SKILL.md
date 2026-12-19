@@ -18,13 +18,21 @@ This skill guides generating source images tailored to Tap Color's build-time Pa
 
 During `npm run build` (`npm run build:assets`), `scripts/convert_artworks.py` discovers every image in `public/assets/paint_by_number/`, auto-trims white borders, frames it into `1600×1600` (with a `48px` margin, mapped to `800×800` world coordinates), and converts it via `scripts/convert_pbn_bin` (or `scripts/convert_pbn.mjs`):
 
-1. **Ink Linework Detection**:
-   - Solid ink: `lum < 26 && chroma < 18`; dark outlines: `lum < 58 && chroma < 45` with `localMean - lum > 16`. (Medium-tone ridge detection is disabled so pastel/colored strokes don't produce hollow/speckled artifacts and instead fall back cleanly to vector polygon borders.) Regions expand up to `UNDER_INK_PX = 3` world pixels behind detected ink.
-   - **Implication**: Outlines **must** be solid dark ink (`#000000`–`#282828`) and thick enough to survive conversion. Artisanal dark tones like **warm espresso-charcoal (`#241D1A`)** or **deep navy (`#18202C`)** extract cleanly and are gentler on the eyes than `#000000`. Medium/light colored outlines (pastel gray, antique gold, cream) are not extracted into `_lines.png`.
-2. **Auto-Trim & Exterior White Background Flood-Fill**:
-   - `load_framed_rgb_grid` checks all 4 corners for near-white (`RGB > 240`) to auto-crop margins; `convert_pbn.mjs` then 4-connected flood-fills from all four edges through near-white pixels (`RGB > 235`) to strip the exterior background.
-   - **Implication**: The outer background must be **pure solid white (`#FFFFFF`)** across all four edges and corners, with no frame/border, and the subject's outer perimeter must have **fully closed black ink outlines**. Any gap lets the white flood-fill leak inside; any off-white tint (`≤ 235`) turns the background into a giant paintable region.
-3. **Lineless Color-Jump Splitting (`COLOR_JUMP_SQ = 38²`)**:
+1. **Ink Linework Detection (`--ink-mode`)**:
+   - **`standard`** *(default)*: Detects solid ink (`lum < 26 && chroma < 18`), dark outlines (`lum < 58 && chroma < 45 && localMean - lum > 16`), **and** thin dark ridges (`lum < 112 && chroma < 72 && localMean - lum > 28`) so fine anti-aliased outlines stay continuous instead of breaking into dashes.
+   - **`thick-ink`**: Detects solid ink and dark outlines **only** (thin dark ridge detection disabled) to prevent hollow/speckled artifacts on pastel or colored strokes when outlines are already bold and uniform.
+   - **`colored-ink`**: Chroma-tolerant extraction (`solid: lum < 30, chroma < 48`; `outline: lum < 85, chroma < 120, localMean - lum > 18`; `ridge: lum < 135, chroma < 140, localMean - lum > 30`) for sepia, navy, bronze, or watercolor ink lineart.
+   - **`none`**: Skips ink extraction entirely (leaves `_lines.png` transparent so regions meet cleanly on vector borders). Used automatically with `--preprocess=painterly`.
+   - Regions expand up to `UNDER_INK_PX = 3` world pixels behind detected ink.
+   - **Never disable ridge detection globally** in `scripts/convert_pbn.rs` or `scripts/convert_pbn.mjs`. Always choose modes per image via `--ink-mode`, `--bg-mode`, and `--preprocess`, which persist in `manifest.json` (`inkMode`, `bgMode`, `preprocess`), `METADATA_BY_KEY`, or `infer_ink_mode` in `scripts/convert_artworks.py`.
+2. **Auto-Trim & Background Stripping (`--bg-mode`)**:
+   - **`white`** *(default)*: `load_framed_rgb_grid` checks all 4 corners for near-white (`RGB > 240`) to auto-crop margins; the converter then 4-connected flood-fills from all four edges through near-white pixels (`RGB > 235`) to strip the exterior background.
+   - **`none`**: Disables auto-trim and interior near-white flood-fill (marking only outer framing padding as exterior) so **full-bleed rectangular scenes, night skies, and edge-touching white snow/clouds** stay paintable without white-bleed leaks.
+   - **Implication**: For `--bg-mode=white`, the outer background must be **pure solid white (`#FFFFFF`)** across all four edges and corners with **fully closed ink outlines** around the subject. For full-bleed art, pass `--bg-mode=none`.
+3. **Optional Painterly Preprocessor (`--preprocess`)**:
+   - **`none`** *(default)*: Preserves flat solid fills directly.
+   - **`painterly`**: Runs a deterministic 2× downsample → 2-pass edge-preserving bilateral filter → K-means quantization (`K=22`) → 3×3 majority cleanup → 2× upsample (with `COLOR_JUMP_SQ = 18²`) so **photos, oil paintings, watercolors, and lineless digital art** segment into clean paintable regions instead of noisy slivers.
+4. **Lineless Color-Jump Splitting (`COLOR_JUMP_SQ = 38²`)**:
    - Adjacent pixels with Euclidean RGB distance `> 38` split into separate regions even without ink lines.
    - **Implication**: Gradients, soft shadows, painterly textures, and noise fragment surfaces into hundreds of noisy slivers. Use **strictly flat solid color fills**; add depth only via **ink-bordered cel-shaded color blocks**.
 4. **Minimum Region Size (`MIN_REGION_PIXELS = 42`) & Eye Sparkles**:
@@ -60,6 +68,21 @@ Choose a difficulty tier based on the user's request; **default to `medium`** wh
   2. **Curated muted-warm palette**: Anchored in sage green, dusty rose, warm ochre, French blue, terracotta, warm cream, soft linen beige, and muted slate blue.
   3. **Generous "breathing room" shapes**: Broad patchwork blocks and chunky appliqué motifs with zero fabric weave texture or stitch dashes (preventing `COLOR_JUMP_SQ` fragmentation).
 
+### Conversion Technique Selection by Image Type
+
+Always match the converter flags (`--ink-mode`, `--bg-mode`, `--preprocess`) to the illustration's line weight, stroke color, background, and shading style:
+
+| Image Type / Style | Recommended Flags | Why |
+| :--- | :--- | :--- |
+| Standard flat vector, storybook scenes, landscapes, fine-line black ink (`--style default`) | `--ink-mode=standard --bg-mode=white --preprocess=none` *(default)* | Preserves thin, anti-aliased interior lines (clouds, waves, roof seams, grass, distant details) without breaking into dashes. |
+| Thick uniform ink with pastel fills/strokes, heirloom quilt, folk-art appliqué (`--style heirloom-quilt`) | `--ink-mode=thick-ink --bg-mode=white --preprocess=none` *(auto for `heirloom-quilt`)* | Bold outlines already pass solid/dark ink thresholds; disabling thin-ridge detection prevents hollow/speckled artifacts on pastel strokes. |
+| Colored / warm / sepia / gold-leaded lineart (anime colored ink, watercolor ink, woodblock) | `--ink-mode=colored-ink` | Chroma-tolerant ridge & outline thresholds extract chromatic dark lines in their natural ink color. |
+| Full-bleed rectangular scenes, night skies, edge-touching white snow/clouds | `--bg-mode=none` | Disables auto-trim and interior near-white flood-fill so the full artwork stays paintable with zero bleed leaks. |
+| Painterly, watercolor, oil painting, photo, or lineless digital art | `--preprocess=painterly --ink-mode=none` *(add `--bg-mode=none` if full-bleed)* | Bilateral smoothing + K-means quantization (`K=22`) turns gradients/brushstrokes into crisp paintable shapes without turning dark shadows into ink blobs. |
+| Existing / imported non-generated images | **Inspect first**, then pick flags above and run `scripts/inspect_pbn.py <key>` | Confirm on `<key>_pbn_lines.png` and automated QA warnings; override explicitly with flags if needed. |
+
+When using `generate_pbn_image.py --verify`, `--ink-mode auto` (the default) automatically selects `none` for `--preprocess painterly`, `thick-ink` for `--style heirloom-quilt`, and `standard` otherwise. In `scripts/convert_artworks.py`, `infer_ink_mode()` defaults to `thick-ink` when `"quilt"` appears in the key or tags and `standard` otherwise, and preserves any explicitly chosen `inkMode` / `bgMode` / `preprocess` in `manifest.json` or `METADATA_BY_KEY`.
+
 ### Subject Simplification Tips
 - **Reaching Medium/Hard region counts cleanly**: Describe **structured sub-regions** (e.g., roof shingles, stone blocks, layered flower petals, scalloped tree canopies, terraced hills, stylized clouds, and ink-bordered shadow/highlight blocks) rather than fine textures.
 - **Animals (fur/feathers)**: Describe *"chunky, ink-bordered cel-shaded color blocks for fur/plumage"* instead of *"fluffy detailed fur strands"*.
@@ -78,13 +101,16 @@ Choose a difficulty tier based on the user's request; **default to `medium`** wh
    - **Common flags**:
      - `--tier easy|medium|hard` (default: `medium`)
      - `--style default|heirloom-quilt` (default: `default`)
+     - `--ink-mode auto|standard|thick-ink|colored-ink|none` (default: `auto` → `none` for `painterly`, `thick-ink` for `heirloom-quilt`, `standard` otherwise)
+     - `--bg-mode white|none` (default: `white`; use `none` for full-bleed or edge-touching white art)
+     - `--preprocess none|painterly` (default: `none`; use `painterly` for photos, paintings, or lineless soft-shaded art)
      - `--extra "<adjustments>"` to append targeted fixes on retries (e.g., thicker outlines or simpler background)
      - `--raw-prompt "<full prompt>"` to bypass the built-in template
      - `--dry-run` to preview the resolved prompt without calling OpenRouter
      - `--verify` to immediately run `scripts/convert_artworks.py <key>` and check region/color counts against the tier target (combine with `--pbn-only` when iterating on an existing key)
      - `--tags "<tag1,tag2>"` to assign gallery category tags (e.g., `--tags "christian,stained-glass"`) when running `--verify`
      - `--model <provider/model>` (defaults to `meta/muse-image-2`; note that `/api/v1/images/generations` only supports dedicated image models, not chat-modality image models)
-   - **Batch generation** (for themed sets): pass `--batch <jobs.json|jobs.jsonl>` (each entry: `{"key", "subject", "tier"?, "style"?, "extra"?, "model"?, "tags"?}`) with `--jobs 3` (generation runs concurrently; `--verify` runs sequentially so `manifest.json` never races).
+   - **Batch generation** (for themed sets): pass `--batch <jobs.json|jobs.jsonl>` (each entry: `{"key", "subject", "tier"?, "style"?, "ink_mode"?, "extra"?, "model"?, "tags"?}`) with `--jobs 3` (generation runs concurrently; `--verify` runs sequentially so `manifest.json` never races).
 2. **Visually inspect** the saved image by opening it with `read_file`:
    - Pure `#FFFFFF` outer background across all 4 edges/corners with generous margin and no border/frame.
    - Continuous, closed black ink outlines with no gaps (especially around white/light elements like snow, clouds, or white petals).
@@ -108,7 +134,15 @@ python3 scripts/convert_artworks.py <key>
 
 Inspect the terminal output and open the converted previews in `public/assets/converted/` using `read_file`:
 - **Region & Color Counts**: Check against the tier table in Section 2. Flag `regions > 550` or `colors == 26` on Easy/Medium.
-- **Line Art (`public/assets/converted/<key>_pbn_lines.png`)**: Verify outlines are crisp, dark, and continuous with no broken edges.
+- **Automated QA (`scripts/inspect_pbn.py`)**: Runs automatically at the end of `generate_pbn_image.py --verify`, or manually:
+  ```bash
+  python3 scripts/inspect_pbn.py <key> [--tier easy|medium|hard]
+  ```
+  Flags missed dark ink (`--ink-mode=standard`), missed colored ink (`--ink-mode=colored-ink`), pastel hollow artifacts (`--ink-mode=thick-ink`), giant background regions or white-bleed leaks (`--bg-mode=none`), palette ceiling saturation, and over-fragmentation (`--preprocess=painterly`).
+- **Line Art (`public/assets/converted/<key>_pbn_lines.png`)**: Verify outlines are crisp, dark, and continuous with no broken/dashed thin lines and no hollow/speckled artifacts on pastel strokes. If the wrong mode was used, re-run:
+  ```bash
+  python3 scripts/convert_artworks.py <key> --force --pbn-only --ink-mode=<standard|thick-ink|colored-ink|none> --bg-mode=<white|none> --preprocess=<none|painterly>
+  ```
 - **Color Reference (`public/assets/converted/<key>_pbn_color.jpg`)**: Verify clean centering, balanced colors, and zero white background bleed into interior shapes.
 
 ### Step 4: Troubleshooting Failed Conversions
@@ -117,9 +151,11 @@ Inspect the terminal output and open the converted previews in `public/assets/co
 | :--- | :--- | :--- |
 | Regions `> 400–550` on Medium, or `colors == 26` | Soft shading / gradients triggering `COLOR_JUMP_SQ`, or overly dense foliage/facets | Regenerate with `--extra "simpler broad shapes, fewer small background details, strictly flat solid fills with zero shading"` (or drop to `--tier easy` for busy scenes). |
 | Regions `< 80` | Subject too sparse or thick merged blocks | Add structured sub-elements (petals, planks, tiles, layered hills, 2-tone ink-bordered color blocks) to `<SUBJECT>`. |
-| White bleed into interior shapes | Gap in outer black outline, or unbordered white shape (snow, clouds, white fur) touching the background | Regenerate with `--extra "thick continuous closed black ink outline around the entire outer silhouette and all white shapes"`. |
+| White bleed into interior shapes (or full-bleed sky stripped) | Gap in outer black outline, or full-bleed white sky/snow touching edges | For full-bleed art, re-run with `--bg-mode=none`. For white-margin art, regenerate with `--extra "thick continuous closed black ink outline around the entire outer silhouette and all white shapes"`. |
+| Photo/painterly/shaded art fragments into hundreds of slivers | Soft gradients or brushstrokes triggering `COLOR_JUMP_SQ` | Re-run with `--preprocess=painterly --ink-mode=none` (add `--bg-mode=none` if full-bleed). |
 | Outer background became a giant paintable region | Background tinted off-white (`RGB ≤ 235`), or an outer frame/border blocked edge flood-fill | Regenerate with `--extra "pure bright white (#FFFFFF) empty background all the way to all four corners, unframed floating vignette"`. |
-| Missing or faint interior lines in `_lines.png` | Colored or thin gray outlines failed ink luminance/chroma thresholds | Regenerate with `--extra "bold uniform pure black (#000000) ink outlines on every detail"`. |
+| Broken, dashed, or missing thin dark outlines in `_lines.png` | Image converted with `--ink-mode=thick-ink` (ridge detection disabled), or outlines are too light/colored | First re-run `python3 scripts/convert_artworks.py <key> --force --pbn-only --ink-mode=standard` (never edit `convert_pbn.*` globally). If the source uses sepia/colored ink, try `--ink-mode=colored-ink`. Otherwise regenerate with `--extra "bold uniform pure black (#000000) ink outlines on every detail"`. |
+| Hollow or speckled line artifacts on pastel/colored strokes | Thin-ridge detection (`standard`) triggered on medium-tone pastel strokes | Re-run `python3 scripts/convert_artworks.py <key> --force --pbn-only --ink-mode=thick-ink` (persists in `manifest.json`). |
 | Printed numbers, text, or color legend baked into `_lines.png` | Model generated a literal PBN worksheet with numbers/key | Regenerate with `--extra "clean blank unnumbered illustration with zero text, zero printed numbers, and zero color legend"` (and avoid `"paint-by-number"` in `<SUBJECT>`). |
 
 ---

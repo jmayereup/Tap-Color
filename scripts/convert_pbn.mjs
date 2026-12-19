@@ -16,7 +16,197 @@ if (args.length < 8) {
   process.exit(1);
 }
 
-const [rawBinPath, wStr, outputId, title, artist, outJsonPath, outLinesPath, lineArtUrl, worldWStr, colorArtUrl] = args;
+const [rawBinPath, wStr, outputId, title, artist, outJsonPath, outLinesPath, lineArtUrl, worldWStr, colorArtUrl, inkModeArg, bgModeArg, preprocessArg] = args;
+const inkMode = inkModeArg || 'standard';
+const bgMode = bgModeArg || 'white';
+const preprocess = preprocessArg || 'none';
+const useThinDarkRidge = inkMode !== 'thick-ink';
+
+function parseBgRect(mode, W, H) {
+  if (!mode.startsWith('none')) return null;
+  if (mode.startsWith('none:')) {
+    const parts = mode.slice(5).split(',').map((s) => parseInt(s.trim(), 10));
+    if (parts.length === 4 && parts.every((n) => Number.isFinite(n))) {
+      const x0 = Math.max(0, Math.min(W, parts[0]));
+      const y0 = Math.max(0, Math.min(H, parts[1]));
+      const x1 = Math.max(x0, Math.min(W, parts[2]));
+      const y1 = Math.max(y0, Math.min(H, parts[3]));
+      return [x0, y0, x1, y1];
+    }
+  }
+  return [0, 0, W, H];
+}
+
+function applyPainterlyPreprocess(data, W, H, rect) {
+  const sw = Math.max(1, Math.floor(W / 2));
+  const sh = Math.max(1, Math.floor(H / 2));
+  const sn = sw * sh;
+  let curR = new Float32Array(sn);
+  let curG = new Float32Array(sn);
+  let curB = new Float32Array(sn);
+  for (let sy = 0; sy < sh; sy++) {
+    const y0 = sy * 2;
+    const y1 = Math.min(H - 1, y0 + 1);
+    for (let sx = 0; sx < sw; sx++) {
+      const x0 = sx * 2;
+      const x1 = Math.min(W - 1, x0 + 1);
+      const idxs = [y0 * W + x0, y0 * W + x1, y1 * W + x0, y1 * W + x1];
+      let sr = 0, sg = 0, sb = 0;
+      for (const pi of idxs) {
+        const o = pi * 4;
+        sr += data[o]; sg += data[o + 1]; sb += data[o + 2];
+      }
+      const si = sy * sw + sx;
+      curR[si] = sr * 0.25; curG[si] = sg * 0.25; curB[si] = sb * 0.25;
+    }
+  }
+
+  const RAD = 3;
+  const sigmaS2 = 2 * 2.5 * 2.5;
+  const sigmaR2 = 2 * 32 * 32;
+  const spatial = new Float32Array(49);
+  for (let dy = -RAD; dy <= RAD; dy++) {
+    for (let dx = -RAD; dx <= RAD; dx++) {
+      spatial[(dy + RAD) * 7 + (dx + RAD)] = Math.exp(-(dx * dx + dy * dy) / sigmaS2);
+    }
+  }
+  const lutStep = 64;
+  const lutLen = Math.floor((3 * 255 * 255) / lutStep) + 2;
+  const rangeLut = new Float32Array(lutLen);
+  for (let i = 0; i < lutLen; i++) rangeLut[i] = Math.exp(-(i * lutStep) / sigmaR2);
+
+  let nxtR = new Float32Array(sn);
+  let nxtG = new Float32Array(sn);
+  let nxtB = new Float32Array(sn);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const ci = y * sw + x;
+        const cr = curR[ci], cg = curG[ci], cb = curB[ci];
+        let wr = 0, wg = 0, wb = 0, wsum = 0;
+        for (let dy = -RAD; dy <= RAD; dy++) {
+          const ny = y + dy;
+          if (ny < 0 || ny >= sh) continue;
+          const nrow = ny * sw;
+          const srow = (dy + RAD) * 7;
+          for (let dx = -RAD; dx <= RAD; dx++) {
+            const nx = x + dx;
+            if (nx < 0 || nx >= sw) continue;
+            const ni = nrow + nx;
+            const dr = curR[ni] - cr, dg = curG[ni] - cg, db = curB[ni] - cb;
+            const li = Math.min(lutLen - 1, Math.floor((dr * dr + dg * dg + db * db) / lutStep));
+            const wt = spatial[srow + dx + RAD] * rangeLut[li];
+            wr += curR[ni] * wt; wg += curG[ni] * wt; wb += curB[ni] * wt; wsum += wt;
+          }
+        }
+        const inv = wsum > 0 ? 1 / wsum : 1;
+        nxtR[ci] = wr * inv; nxtG[ci] = wg * inv; nxtB[ci] = wb * inv;
+      }
+    }
+    [curR, nxtR] = [nxtR, curR];
+    [curG, nxtG] = [nxtG, curG];
+    [curB, nxtB] = [nxtB, curB];
+  }
+
+  const K = 22;
+  const [rx0, ry0, rx1, ry1] = rect
+    ? [Math.floor(rect[0] / 2), Math.floor(rect[1] / 2), Math.min(sw, Math.floor(rect[2] / 2)), Math.min(sh, Math.floor(rect[3] / 2))]
+    : [0, 0, sw, sh];
+  const samples = [];
+  for (let y = ry0; y < ry1; y += 6) {
+    for (let x = rx0; x < rx1; x += 6) {
+      const si = y * sw + x;
+      const r = curR[si], g = curG[si], b = curB[si];
+      if (rect || !(r > 245 && g > 245 && b > 245)) samples.push([r, g, b]);
+    }
+  }
+  if (samples.length < K) {
+    samples.length = 0;
+    for (let y = ry0; y < ry1; y++) {
+      for (let x = rx0; x < rx1; x++) {
+        const si = y * sw + x;
+        samples.push([curR[si], curG[si], curB[si]]);
+      }
+    }
+  }
+  if (!samples.length) return;
+
+  const sorted = samples.slice().sort((a, b) =>
+    (0.299 * a[0] + 0.587 * a[1] + 0.114 * a[2]) - (0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2])
+  );
+  const centroids = Array.from({ length: K }, (_, c) => {
+    const p = sorted[Math.min(sorted.length - 1, Math.floor((c * sorted.length) / K))];
+    return [p[0], p[1], p[2]];
+  });
+
+  for (let iter = 0; iter < 12; iter++) {
+    const sr = new Float64Array(K), sg = new Float64Array(K), sb = new Float64Array(K), cnt = new Int32Array(K);
+    for (let i = 0; i < samples.length; i++) {
+      const [r, g, b] = samples[i];
+      let bk = 0, bd = Infinity;
+      for (let k = 0; k < K; k++) {
+        const dr = r - centroids[k][0], dg = g - centroids[k][1], db = b - centroids[k][2];
+        const d = dr * dr + dg * dg + db * db;
+        if (d < bd) { bd = d; bk = k; }
+      }
+      sr[bk] += r; sg[bk] += g; sb[bk] += b; cnt[bk]++;
+    }
+    for (let k = 0; k < K; k++) {
+      if (cnt[k] > 0) {
+        centroids[k][0] = sr[k] / cnt[k];
+        centroids[k][1] = sg[k] / cnt[k];
+        centroids[k][2] = sb[k] / cnt[k];
+      }
+    }
+  }
+
+  const labels = new Uint8Array(sn);
+  for (let i = 0; i < sn; i++) {
+    const r = curR[i], g = curG[i], b = curB[i];
+    let bk = 0, bd = Infinity;
+    for (let k = 0; k < K; k++) {
+      const dr = r - centroids[k][0], dg = g - centroids[k][1], db = b - centroids[k][2];
+      const d = dr * dr + dg * dg + db * db;
+      if (d < bd) { bd = d; bk = k; }
+    }
+    labels[i] = bk;
+  }
+
+  const clean = new Uint8Array(labels);
+  const counts = new Uint8Array(K);
+  for (let y = 1; y < sh - 1; y++) {
+    for (let x = 1; x < sw - 1; x++) {
+      counts.fill(0);
+      for (let dy = -1; dy <= 1; dy++) {
+        const row = (y + dy) * sw;
+        for (let dx = -1; dx <= 1; dx++) counts[labels[row + x + dx]]++;
+      }
+      let best = labels[y * sw + x];
+      let bestC = counts[best];
+      for (let k = 0; k < K; k++) {
+        if (counts[k] > bestC) { bestC = counts[k]; best = k; }
+      }
+      clean[y * sw + x] = best;
+    }
+  }
+
+  const centU8 = centroids.map(([r, g, b]) => [
+    Math.max(0, Math.min(255, Math.round(r))),
+    Math.max(0, Math.min(255, Math.round(g))),
+    Math.max(0, Math.min(255, Math.round(b))),
+  ]);
+  for (let y = 0; y < H; y++) {
+    const lrow = Math.min(sh - 1, Math.floor(y / 2)) * sw;
+    const drow = y * W;
+    for (let x = 0; x < W; x++) {
+      const rgb = centU8[clean[lrow + Math.min(sw - 1, Math.floor(x / 2))]];
+      const o = (drow + x) * 4;
+      data[o] = rgb[0]; data[o + 1] = rgb[1]; data[o + 2] = rgb[2]; data[o + 3] = 255;
+    }
+  }
+}
+
+const bgRect = parseBgRect(bgMode, W, H);
 const W = parseInt(wStr, 10);
 const H = W;
 const N = W * H;
@@ -26,6 +216,9 @@ const invScale = worldW / W;
 
 const rgbaBuf = fs.readFileSync(rawBinPath);
 const data = new Uint8ClampedArray(rgbaBuf.buffer, rgbaBuf.byteOffset, rgbaBuf.byteLength);
+if (preprocess === 'painterly') {
+  applyPainterlyPreprocess(data, W, H, bgRect);
+}
 
 // --- Color Space Helpers (sRGB -> CIELAB) ---
 function rgbToHex(r, g, b) {
@@ -95,30 +288,40 @@ const coreInk = new Uint8Array(N);
 let inkR = 0, inkG = 0, inkB = 0, inkCount = 0;
 
 const localMeanRad = Math.max(4, Math.round(6 * scaleFactor));
-for (let y = 0; y < H; y++) {
-  const row = y * W;
-  for (let x = 0; x < W; x++) {
-    const i = row + x;
-    const lv = lum[i];
-    const ch = chromaArr[i];
-    const localMean = getLocalMeanLum(x, y, localMeanRad);
+if (inkMode !== 'none') {
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    for (let x = 0; x < W; x++) {
+      const i = row + x;
+      const lv = lum[i];
+      const ch = chromaArr[i];
+      const localMean = getLocalMeanLum(x, y, localMeanRad);
 
-    // 1) True near-black solid ink (always ink, even in solid pupils or thick lines)
-    // 2) Medium-dark outline ink (charcoal/dark-brown outlines that are darker than surrounding fills)
-    // 3) Thin dark ridge (anti-aliased thin lines & veins sharply darker than surroundings)
-    // Flat dark-colored fills (dark brown hair/shadows, dark teal hills, hooves) have localMean - lv ≈ 0 so they stay paintable!
-    const isSolidDarkInk = lv < 26 && ch < 18;
-    const isDarkOutline = lv < 58 && ch < 45 && (localMean - lv) > 16;
-    const isThinDarkRidge = false;
+      let isInk = false;
+      let sampleInkColor = false;
+      if (inkMode === 'colored-ink') {
+        const isSolidDarkInk = lv < 30 && ch < 48;
+        const isDarkOutline = lv < 85 && ch < 120 && (localMean - lv) > 18;
+        const isThinDarkRidge = lv < 135 && ch < 140 && (localMean - lv) > 30;
+        isInk = isSolidDarkInk || isDarkOutline || isThinDarkRidge;
+        sampleInkColor = isSolidDarkInk || isDarkOutline;
+      } else {
+        const isSolidDarkInk = lv < 26 && ch < 18;
+        const isDarkOutline = lv < 58 && ch < 45 && (localMean - lv) > 16;
+        const isThinDarkRidge = useThinDarkRidge && lv < 112 && ch < 72 && (localMean - lv) > 28;
+        isInk = isSolidDarkInk || isDarkOutline || isThinDarkRidge;
+        sampleInkColor = isSolidDarkInk;
+      }
 
-    if (isSolidDarkInk || isDarkOutline || isThinDarkRidge) {
-      coreInk[i] = 1;
-      if (isSolidDarkInk) {
-        const o = i * 4;
-        inkR += data[o];
-        inkG += data[o + 1];
-        inkB += data[o + 2];
-        inkCount++;
+      if (isInk) {
+        coreInk[i] = 1;
+        if (sampleInkColor) {
+          const o = i * 4;
+          inkR += data[o];
+          inkG += data[o + 1];
+          inkB += data[o + 2];
+          inkCount++;
+        }
       }
     }
   }
@@ -211,24 +414,37 @@ function isNearWhite(idx) {
   return data[o] > 235 && data[o + 1] > 235 && data[o + 2] > 235;
 }
 
-for (let x = 0; x < W; x++) {
-  const top = x;
-  const bot = (H - 1) * W + x;
-  if (!coreInk[top] && isNearWhite(top) && !isExteriorBg[top]) {
-    isExteriorBg[top] = 1; queue[qTail++] = top;
+if (bgRect) {
+  const [rx0, ry0, rx1, ry1] = bgRect;
+  for (let y = 0; y < H; y++) {
+    const row = y * W;
+    if (y < ry0 || y >= ry1) {
+      for (let x = 0; x < W; x++) isExteriorBg[row + x] = 1;
+    } else {
+      for (let x = 0; x < rx0; x++) isExteriorBg[row + x] = 1;
+      for (let x = rx1; x < W; x++) isExteriorBg[row + x] = 1;
+    }
   }
-  if (!coreInk[bot] && isNearWhite(bot) && !isExteriorBg[bot]) {
-    isExteriorBg[bot] = 1; queue[qTail++] = bot;
+} else {
+  for (let x = 0; x < W; x++) {
+    const top = x;
+    const bot = (H - 1) * W + x;
+    if (!coreInk[top] && isNearWhite(top) && !isExteriorBg[top]) {
+      isExteriorBg[top] = 1; queue[qTail++] = top;
+    }
+    if (!coreInk[bot] && isNearWhite(bot) && !isExteriorBg[bot]) {
+      isExteriorBg[bot] = 1; queue[qTail++] = bot;
+    }
   }
-}
-for (let y = 0; y < H; y++) {
-  const left = y * W;
-  const right = y * W + (W - 1);
-  if (!coreInk[left] && isNearWhite(left) && !isExteriorBg[left]) {
-    isExteriorBg[left] = 1; queue[qTail++] = left;
-  }
-  if (!coreInk[right] && isNearWhite(right) && !isExteriorBg[right]) {
-    isExteriorBg[right] = 1; queue[qTail++] = right;
+  for (let y = 0; y < H; y++) {
+    const left = y * W;
+    const right = y * W + (W - 1);
+    if (!coreInk[left] && isNearWhite(left) && !isExteriorBg[left]) {
+      isExteriorBg[left] = 1; queue[qTail++] = left;
+    }
+    if (!coreInk[right] && isNearWhite(right) && !isExteriorBg[right]) {
+      isExteriorBg[right] = 1; queue[qTail++] = right;
+    }
   }
 }
 
@@ -302,7 +518,7 @@ for (let y = 0; y < H; y++) {
   }
 }
 
-const COLOR_JUMP_SQ = 38 * 38; // splits sharp flat-color transitions without ink lines
+const COLOR_JUMP_SQ = preprocess === 'painterly' ? 18 * 18 : 38 * 38; // splits sharp flat-color transitions without ink lines
 
 for (let i = 0; i < N; i++) {
   if (isInkOrHalo[i] || isExteriorBg[i] || seedMap[i] !== 0) continue;

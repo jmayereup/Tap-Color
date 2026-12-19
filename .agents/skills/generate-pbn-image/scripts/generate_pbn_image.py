@@ -17,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[4]
 DEFAULT_OUT_DIR = REPO_ROOT / "public" / "assets" / "paint_by_number"
 MANIFEST_PATH = REPO_ROOT / "public" / "assets" / "converted" / "manifest.json"
 CONVERT_SCRIPT = REPO_ROOT / "scripts" / "convert_artworks.py"
+INSPECT_SCRIPT = REPO_ROOT / "scripts" / "inspect_pbn.py"
 ENV_PATH = REPO_ROOT / ".env"
 DEFAULT_MODEL = "meta/muse-image-2"
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
@@ -29,6 +30,17 @@ TIER_TARGETS = {
 }
 
 STYLE_PRESETS = ("default", "heirloom-quilt")
+INK_MODES = ("auto", "standard", "thick-ink", "colored-ink", "none")
+BG_MODES = ("white", "none")
+PREPROCESS_MODES = ("none", "painterly")
+
+
+def resolve_ink_mode(ink_mode: str, style: str, preprocess: str = "none") -> str:
+    if ink_mode != "auto":
+        return ink_mode
+    if preprocess == "painterly":
+        return "none"
+    return "thick-ink" if style == "heirloom-quilt" else "standard"
 
 # Positive-framed modifiers (avoids pink-elephant negative keywords on endpoints without negative_prompt).
 DIFFICULTY_MODIFIERS = {
@@ -212,8 +224,23 @@ def generate_image(
     return out_path
 
 
-def verify_key(key: str, tier: str, pbn_only: bool = False, tags: str = "") -> None:
-    cmd = [sys.executable, str(CONVERT_SCRIPT), key]
+def verify_key(
+    key: str,
+    tier: str,
+    pbn_only: bool = False,
+    tags: str = "",
+    ink_mode: str = "standard",
+    bg_mode: str = "white",
+    preprocess: str = "none",
+) -> None:
+    cmd = [
+        sys.executable,
+        str(CONVERT_SCRIPT),
+        key,
+        f"--ink-mode={ink_mode}",
+        f"--bg-mode={bg_mode}",
+        f"--preprocess={preprocess}",
+    ]
     if pbn_only:
         cmd.append("--pbn-only")
     if tags.strip():
@@ -253,8 +280,23 @@ def verify_key(key: str, tier: str, pbn_only: bool = False, tags: str = "") -> N
     for w in warnings:
         print(f"  - {w}")
 
+    if INSPECT_SCRIPT.exists():
+        subprocess.run(
+            [sys.executable, str(INSPECT_SCRIPT), key, "--tier", tier],
+            check=False,
+            cwd=str(REPO_ROOT),
+        )
 
-def load_batch_items(batch_path: Path, default_tier: str, default_model: str, default_style: str = "default") -> list[dict]:
+
+def load_batch_items(
+    batch_path: Path,
+    default_tier: str,
+    default_model: str,
+    default_style: str = "default",
+    default_ink_mode: str = "auto",
+    default_bg_mode: str = "white",
+    default_preprocess: str = "none",
+) -> list[dict]:
     text = batch_path.read_text(encoding="utf-8").strip()
     if not text:
         raise ValueError(f"Batch file {batch_path} is empty.")
@@ -273,6 +315,15 @@ def load_batch_items(batch_path: Path, default_tier: str, default_model: str, de
         style = item.get("style", default_style)
         if style not in STYLE_PRESETS:
             raise ValueError(f"Batch item #{idx} has invalid style {style!r}.")
+        ink_mode = item.get("ink_mode", default_ink_mode)
+        if ink_mode not in INK_MODES:
+            raise ValueError(f"Batch item #{idx} has invalid ink_mode {ink_mode!r}.")
+        bg_mode = item.get("bg_mode", default_bg_mode)
+        if bg_mode not in BG_MODES:
+            raise ValueError(f"Batch item #{idx} has invalid bg_mode {bg_mode!r}.")
+        preprocess = item.get("preprocess", default_preprocess)
+        if preprocess not in PREPROCESS_MODES:
+            raise ValueError(f"Batch item #{idx} has invalid preprocess {preprocess!r}.")
         raw_tags = item.get("tags", "")
         if isinstance(raw_tags, list):
             raw_tags = ",".join(str(t).strip() for t in raw_tags if str(t).strip())
@@ -281,6 +332,9 @@ def load_batch_items(batch_path: Path, default_tier: str, default_model: str, de
             "subject": item.get("subject", ""),
             "tier": tier,
             "style": style,
+            "ink_mode": ink_mode,
+            "bg_mode": bg_mode,
+            "preprocess": preprocess,
             "model": item.get("model", default_model),
             "extra": item.get("extra", ""),
             "raw_prompt": item.get("raw_prompt", ""),
@@ -307,6 +361,24 @@ def main() -> None:
         default="default",
         help="Style preset (default: default; 'heirloom-quilt' uses warm espresso-charcoal outlines and muted-warm palettes)",
     )
+    parser.add_argument(
+        "--ink-mode",
+        choices=list(INK_MODES),
+        default="auto",
+        help="Ink-detection conversion mode for --verify (default: auto -> 'none' for painterly, 'thick-ink' for heirloom-quilt, 'standard' otherwise)",
+    )
+    parser.add_argument(
+        "--bg-mode",
+        choices=list(BG_MODES),
+        default="white",
+        help="Background stripping mode for --verify (default: white; 'none' for full-bleed/non-white scenes)",
+    )
+    parser.add_argument(
+        "--preprocess",
+        choices=list(PREPROCESS_MODES),
+        default="none",
+        help="Optional pre-conversion filter for --verify (default: none; 'painterly' for photos/paintings/lineless art)",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL, help=f"OpenRouter image model (default: {DEFAULT_MODEL})")
     parser.add_argument("--extra", default="", help="Additional comma-separated prompt instructions appended to the template")
     parser.add_argument("--raw-prompt", default="", help="Use this exact prompt instead of the built-in template")
@@ -320,7 +392,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.batch:
-        items = load_batch_items(args.batch, args.tier, args.model, args.style)
+        items = load_batch_items(args.batch, args.tier, args.model, args.style, args.ink_mode, args.bg_mode, args.preprocess)
         if args.dry_run:
             for item in items:
                 generate_image(
@@ -333,6 +405,10 @@ def main() -> None:
                     raw_prompt=item["raw_prompt"],
                     style=item["style"],
                     dry_run=True,
+                )
+                print(
+                    f"  ink_mode={resolve_ink_mode(item['ink_mode'], item['style'], item['preprocess'])} "
+                    f"bg_mode={item['bg_mode']} preprocess={item['preprocess']}"
                 )
             return
 
@@ -368,7 +444,15 @@ def main() -> None:
         if args.verify:
             # Run verification sequentially so manifest.json writes never race.
             for item in succeeded:
-                verify_key(item["key"], item["tier"], pbn_only=args.pbn_only, tags=item.get("tags") or args.tags)
+                verify_key(
+                    item["key"],
+                    item["tier"],
+                    pbn_only=args.pbn_only,
+                    tags=item.get("tags") or args.tags,
+                    ink_mode=resolve_ink_mode(item["ink_mode"], item["style"], item["preprocess"]),
+                    bg_mode=item["bg_mode"],
+                    preprocess=item["preprocess"],
+                )
 
         if failed:
             print(f"\nBatch finished with {len(failed)} failure(s) out of {len(items)}.", file=sys.stderr)
@@ -389,10 +473,23 @@ def main() -> None:
         style=args.style,
         dry_run=args.dry_run,
     )
-    if out_path is not None:
+    if args.dry_run:
+        print(
+            f"  ink_mode={resolve_ink_mode(args.ink_mode, args.style, args.preprocess)} "
+            f"bg_mode={args.bg_mode} preprocess={args.preprocess}"
+        )
+    elif out_path is not None:
         print(f"Saved {out_path} ({out_path.stat().st_size} bytes)")
         if args.verify:
-            verify_key(args.key, args.tier, pbn_only=args.pbn_only, tags=args.tags)
+            verify_key(
+                args.key,
+                args.tier,
+                pbn_only=args.pbn_only,
+                tags=args.tags,
+                ink_mode=resolve_ink_mode(args.ink_mode, args.style, args.preprocess),
+                bg_mode=args.bg_mode,
+                preprocess=args.preprocess,
+            )
 
 
 if __name__ == "__main__":

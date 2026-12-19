@@ -214,10 +214,292 @@ fn signed_area(lp: &[Pt]) -> f64 {
     a * 0.5
 }
 
+fn parse_bg_rect(bg_mode: &str, w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
+    if !bg_mode.starts_with("none") {
+        return None;
+    }
+    if let Some(rest) = bg_mode.strip_prefix("none:") {
+        let parts: Vec<&str> = rest.split(',').collect();
+        if parts.len() == 4 {
+            if let (Ok(x0), Ok(y0), Ok(x1), Ok(y1)) = (
+                parts[0].trim().parse::<usize>(),
+                parts[1].trim().parse::<usize>(),
+                parts[2].trim().parse::<usize>(),
+                parts[3].trim().parse::<usize>(),
+            ) {
+                let cx0 = x0.min(w);
+                let cy0 = y0.min(h);
+                let cx1 = x1.min(w).max(cx0);
+                let cy1 = y1.min(h).max(cy0);
+                return Some((cx0, cy0, cx1, cy1));
+            }
+        }
+    }
+    Some((0, 0, w, h))
+}
+
+fn apply_painterly_preprocess(data: &mut [u8], w: usize, h: usize, rect: Option<(usize, usize, usize, usize)>) {
+    let sw = (w / 2).max(1);
+    let sh = (h / 2).max(1);
+    let sn = sw * sh;
+
+    // 2x box-average downsample to sw x sh
+    let mut cur_r = vec![0.0f32; sn];
+    let mut cur_g = vec![0.0f32; sn];
+    let mut cur_b = vec![0.0f32; sn];
+    for sy in 0..sh {
+        let y0 = sy * 2;
+        let y1 = (y0 + 1).min(h - 1);
+        for sx in 0..sw {
+            let x0 = sx * 2;
+            let x1 = (x0 + 1).min(w - 1);
+            let idxs = [y0 * w + x0, y0 * w + x1, y1 * w + x0, y1 * w + x1];
+            let mut sr = 0.0f32;
+            let mut sg = 0.0f32;
+            let mut sb = 0.0f32;
+            for &pi in &idxs {
+                let o = pi * 4;
+                sr += data[o] as f32;
+                sg += data[o + 1] as f32;
+                sb += data[o + 2] as f32;
+            }
+            let si = sy * sw + sx;
+            cur_r[si] = sr * 0.25;
+            cur_g[si] = sg * 0.25;
+            cur_b[si] = sb * 0.25;
+        }
+    }
+
+    // 2-pass edge-preserving bilateral filter (radius 3, sigma_s=2.5, sigma_r=32.0)
+    const RAD: isize = 3;
+    const SIGMA_S2: f32 = 2.0 * 2.5 * 2.5;
+    const SIGMA_R2: f32 = 2.0 * 32.0 * 32.0;
+    let mut spatial = [0.0f32; 49];
+    for dy in -RAD..=RAD {
+        for dx in -RAD..=RAD {
+            let d2 = (dx * dx + dy * dy) as f32;
+            spatial[((dy + RAD) * 7 + (dx + RAD)) as usize] = (-d2 / SIGMA_S2).exp();
+        }
+    }
+    const LUT_MAX: usize = 3 * 255 * 255;
+    let lut_step: usize = 64;
+    let lut_len = (LUT_MAX / lut_step) + 2;
+    let mut range_lut = vec![0.0f32; lut_len];
+    for i in 0..lut_len {
+        let d2 = (i * lut_step) as f32;
+        range_lut[i] = (-d2 / SIGMA_R2).exp();
+    }
+
+    let mut nxt_r = vec![0.0f32; sn];
+    let mut nxt_g = vec![0.0f32; sn];
+    let mut nxt_b = vec![0.0f32; sn];
+
+    for _pass in 0..2 {
+        for y in 0..sh {
+            let iy = y as isize;
+            for x in 0..sw {
+                let ix = x as isize;
+                let ci = y * sw + x;
+                let cr = cur_r[ci];
+                let cg = cur_g[ci];
+                let cb = cur_b[ci];
+                let mut wr = 0.0f32;
+                let mut wg = 0.0f32;
+                let mut wb = 0.0f32;
+                let mut wsum = 0.0f32;
+                for dy in -RAD..=RAD {
+                    let ny = iy + dy;
+                    if ny < 0 || ny >= sh as isize {
+                        continue;
+                    }
+                    let nrow = (ny as usize) * sw;
+                    let srow = ((dy + RAD) * 7) as usize;
+                    for dx in -RAD..=RAD {
+                        let nx = ix + dx;
+                        if nx < 0 || nx >= sw as isize {
+                            continue;
+                        }
+                        let ni = nrow + nx as usize;
+                        let dr = cur_r[ni] - cr;
+                        let dg = cur_g[ni] - cg;
+                        let db = cur_b[ni] - cb;
+                        let d2 = (dr * dr + dg * dg + db * db) as usize;
+                        let li = (d2 / lut_step).min(lut_len - 1);
+                        let wt = spatial[srow + (dx + RAD) as usize] * range_lut[li];
+                        wr += cur_r[ni] * wt;
+                        wg += cur_g[ni] * wt;
+                        wb += cur_b[ni] * wt;
+                        wsum += wt;
+                    }
+                }
+                let inv = if wsum > 0.0 { 1.0 / wsum } else { 1.0 };
+                nxt_r[ci] = wr * inv;
+                nxt_g[ci] = wg * inv;
+                nxt_b[ci] = wb * inv;
+            }
+        }
+        std::mem::swap(&mut cur_r, &mut nxt_r);
+        std::mem::swap(&mut cur_g, &mut nxt_g);
+        std::mem::swap(&mut cur_b, &mut nxt_b);
+    }
+
+    // Deterministic K-means quantization (K=22, 12 iterations)
+    const K: usize = 22;
+    let (rx0, ry0, rx1, ry1) = match rect {
+        Some((x0, y0, x1, y1)) => (x0 / 2, y0 / 2, (x1 / 2).min(sw), (y1 / 2).min(sh)),
+        None => (0, 0, sw, sh),
+    };
+
+    let mut samples: Vec<(f32, f32, f32)> = Vec::with_capacity(20000);
+    let mut y = ry0;
+    while y < ry1 {
+        let mut x = rx0;
+        while x < rx1 {
+            let si = y * sw + x;
+            let r = cur_r[si];
+            let g = cur_g[si];
+            let b = cur_b[si];
+            if rect.is_some() || !(r > 245.0 && g > 245.0 && b > 245.0) {
+                samples.push((r, g, b));
+            }
+            x += 6;
+        }
+        y += 6;
+    }
+    if samples.len() < K {
+        samples.clear();
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let si = y * sw + x;
+                samples.push((cur_r[si], cur_g[si], cur_b[si]));
+            }
+        }
+    }
+    if samples.is_empty() {
+        return;
+    }
+
+    // Deterministic luminance-sorted quantile init
+    let mut sorted = samples.clone();
+    sorted.sort_by(|a, b| {
+        let la = 0.299 * a.0 + 0.587 * a.1 + 0.114 * a.2;
+        let lb = 0.299 * b.0 + 0.587 * b.1 + 0.114 * b.2;
+        la.partial_cmp(&lb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut centroids = [(0.0f32, 0.0f32, 0.0f32); K];
+    for c in 0..K {
+        let idx = ((c * sorted.len()) / K).min(sorted.len() - 1);
+        centroids[c] = sorted[idx];
+    }
+
+    for _iter in 0..12 {
+        let mut sum_r = [0.0f64; K];
+        let mut sum_g = [0.0f64; K];
+        let mut sum_b = [0.0f64; K];
+        let mut cnt = [0usize; K];
+        for &(r, g, b) in &samples {
+            let mut best_k = 0usize;
+            let mut best_d = f32::MAX;
+            for k in 0..K {
+                let dr = r - centroids[k].0;
+                let dg = g - centroids[k].1;
+                let db = b - centroids[k].2;
+                let d = dr * dr + dg * dg + db * db;
+                if d < best_d {
+                    best_d = d;
+                    best_k = k;
+                }
+            }
+            sum_r[best_k] += r as f64;
+            sum_g[best_k] += g as f64;
+            sum_b[best_k] += b as f64;
+            cnt[best_k] += 1;
+        }
+        for k in 0..K {
+            if cnt[k] > 0 {
+                centroids[k] = (
+                    (sum_r[k] / cnt[k] as f64) as f32,
+                    (sum_g[k] / cnt[k] as f64) as f32,
+                    (sum_b[k] / cnt[k] as f64) as f32,
+                );
+            }
+        }
+    }
+
+    // Assign every sw x sh pixel to nearest centroid
+    let mut labels = vec![0u8; sn];
+    for i in 0..sn {
+        let r = cur_r[i];
+        let g = cur_g[i];
+        let b = cur_b[i];
+        let mut best_k = 0u8;
+        let mut best_d = f32::MAX;
+        for k in 0..K {
+            let dr = r - centroids[k].0;
+            let dg = g - centroids[k].1;
+            let db = b - centroids[k].2;
+            let d = dr * dr + dg * dg + db * db;
+            if d < best_d {
+                best_d = d;
+                best_k = k as u8;
+            }
+        }
+        labels[i] = best_k;
+    }
+
+    // 1 pass of 3x3 majority-mode filter to eliminate 1px speckles
+    let mut clean_labels = labels.clone();
+    for y in 1..(sh.saturating_sub(1)) {
+        for x in 1..(sw.saturating_sub(1)) {
+            let mut counts = [0u8; K];
+            for dy in 0..3 {
+                let row = (y + dy - 1) * sw;
+                for dx in 0..3 {
+                    counts[labels[row + x + dx - 1] as usize] += 1;
+                }
+            }
+            let cur = labels[y * sw + x];
+            let mut best = cur;
+            let mut best_c = counts[cur as usize];
+            for k in 0..K {
+                if counts[k] > best_c {
+                    best_c = counts[k];
+                    best = k as u8;
+                }
+            }
+            clean_labels[y * sw + x] = best;
+        }
+    }
+
+    // 2x nearest-neighbor upsample back into RGBA buffer
+    let cent_u8: Vec<[u8; 3]> = centroids
+        .iter()
+        .map(|&(r, g, b)| [
+            js_round(r as f64).clamp(0, 255) as u8,
+            js_round(g as f64).clamp(0, 255) as u8,
+            js_round(b as f64).clamp(0, 255) as u8,
+        ])
+        .collect();
+    for y in 0..h {
+        let sy = (y / 2).min(sh - 1);
+        let lrow = sy * sw;
+        let drow = y * w;
+        for x in 0..w {
+            let sx = (x / 2).min(sw - 1);
+            let rgb = cent_u8[clean_labels[lrow + sx] as usize];
+            let o = (drow + x) * 4;
+            data[o] = rgb[0];
+            data[o + 1] = rgb[1];
+            data[o + 2] = rgb[2];
+            data[o + 3] = 255;
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 9 {
-        eprintln!("Usage: convert_pbn_bin <raw_rgba_bin> <W> <output_id> <title> <artist> <out_json> <out_lines_rgba> <line_art_url> [worldW] [colorArtUrl]");
+        eprintln!("Usage: convert_pbn_bin <raw_rgba_bin> <W> <output_id> <title> <artist> <out_json> <out_lines_rgba> <line_art_url> [worldW] [colorArtUrl] [inkMode] [bgMode] [preprocess]");
         process::exit(1);
     }
 
@@ -241,12 +523,33 @@ fn main() {
     } else {
         None
     };
+    let ink_mode: &str = if args.len() > 11 && !args[11].is_empty() {
+        &args[11]
+    } else {
+        "standard"
+    };
+    let bg_mode: &str = if args.len() > 12 && !args[12].is_empty() {
+        &args[12]
+    } else {
+        "white"
+    };
+    let preprocess: &str = if args.len() > 13 && !args[13].is_empty() {
+        &args[13]
+    } else {
+        "none"
+    };
+    let use_thin_dark_ridge = ink_mode != "thick-ink";
+    let bg_rect = parse_bg_rect(bg_mode, w, h);
 
     let scale_factor = w as f64 / world_w as f64;
     let inv_scale = world_w as f64 / w as f64;
 
-    let data = fs::read(raw_bin_path).expect("Failed to read raw_rgba_bin");
+    let mut data = fs::read(raw_bin_path).expect("Failed to read raw_rgba_bin");
     assert!(data.len() >= n * 4, "RGBA buffer too small");
+
+    if preprocess == "painterly" {
+        apply_painterly_preprocess(&mut data, w, h, bg_rect);
+    }
 
     // --- Step 1: Detect Core Ink Linework ---
     let mut lum = vec![0.0f32; n];
@@ -294,26 +597,36 @@ fn main() {
     let mut ink_count: u64 = 0;
 
     let local_mean_rad = (js_round(6.0 * scale_factor)).max(4) as usize;
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let i = row + x;
-            let lv = lum[i] as f64;
-            let ch = chroma_arr[i] as f64;
-            let local_mean = get_local_mean_lum(x, y, local_mean_rad);
+    if ink_mode != "none" {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let i = row + x;
+                let lv = lum[i] as f64;
+                let ch = chroma_arr[i] as f64;
+                let local_mean = get_local_mean_lum(x, y, local_mean_rad);
 
-            let is_solid_dark_ink = lv < 26.0 && ch < 18.0;
-            let is_dark_outline = lv < 58.0 && ch < 45.0 && (local_mean - lv) > 16.0;
-            // isThinDarkRidge intentionally disabled (Option 1) to prevent hollow artifacts on pastel strokes
+                let (is_ink, sample_ink_color) = if ink_mode == "colored-ink" {
+                    let is_solid_dark_ink = lv < 30.0 && ch < 48.0;
+                    let is_dark_outline = lv < 85.0 && ch < 120.0 && (local_mean - lv) > 18.0;
+                    let is_thin_dark_ridge = lv < 135.0 && ch < 140.0 && (local_mean - lv) > 30.0;
+                    (is_solid_dark_ink || is_dark_outline || is_thin_dark_ridge, is_solid_dark_ink || is_dark_outline)
+                } else {
+                    let is_solid_dark_ink = lv < 26.0 && ch < 18.0;
+                    let is_dark_outline = lv < 58.0 && ch < 45.0 && (local_mean - lv) > 16.0;
+                    let is_thin_dark_ridge = use_thin_dark_ridge && lv < 112.0 && ch < 72.0 && (local_mean - lv) > 28.0;
+                    (is_solid_dark_ink || is_dark_outline || is_thin_dark_ridge, is_solid_dark_ink)
+                };
 
-            if is_solid_dark_ink || is_dark_outline {
-                core_ink[i] = 1;
-                if is_solid_dark_ink {
-                    let o = i * 4;
-                    ink_r += data[o] as u64;
-                    ink_g += data[o + 1] as u64;
-                    ink_b += data[o + 2] as u64;
-                    ink_count += 1;
+                if is_ink {
+                    core_ink[i] = 1;
+                    if sample_ink_color {
+                        let o = i * 4;
+                        ink_r += data[o] as u64;
+                        ink_g += data[o + 1] as u64;
+                        ink_b += data[o + 2] as u64;
+                        ink_count += 1;
+                    }
                 }
             }
         }
@@ -398,69 +711,87 @@ fn main() {
     // --- Step 2: Exterior White Background Detection ---
     let mut is_exterior_bg = vec![0u8; n];
     let mut queue: Vec<usize> = Vec::with_capacity(n / 4);
-
-    let is_near_white = |idx: usize| -> bool {
-        let o = idx * 4;
-        data[o] > 235 && data[o + 1] > 235 && data[o + 2] > 235
-    };
-
-    for x in 0..w {
-        let top = x;
-        let bot = (h - 1) * w + x;
-        if core_ink[top] == 0 && is_near_white(top) && is_exterior_bg[top] == 0 {
-            is_exterior_bg[top] = 1;
-            queue.push(top);
-        }
-        if core_ink[bot] == 0 && is_near_white(bot) && is_exterior_bg[bot] == 0 {
-            is_exterior_bg[bot] = 1;
-            queue.push(bot);
-        }
-    }
-    for y in 0..h {
-        let left = y * w;
-        let right = y * w + (w - 1);
-        if core_ink[left] == 0 && is_near_white(left) && is_exterior_bg[left] == 0 {
-            is_exterior_bg[left] = 1;
-            queue.push(left);
-        }
-        if core_ink[right] == 0 && is_near_white(right) && is_exterior_bg[right] == 0 {
-            is_exterior_bg[right] = 1;
-            queue.push(right);
-        }
-    }
-
     let mut q_head = 0usize;
-    while q_head < queue.len() {
-        let curr = queue[q_head];
-        q_head += 1;
-        let cx = curr % w;
-        let cy = curr / w;
-        if cx > 0 {
-            let nb = curr - 1;
-            if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
-                is_exterior_bg[nb] = 1;
-                queue.push(nb);
+
+    if let Some((rx0, ry0, rx1, ry1)) = bg_rect {
+        for y in 0..h {
+            let row = y * w;
+            if y < ry0 || y >= ry1 {
+                for x in 0..w {
+                    is_exterior_bg[row + x] = 1;
+                }
+            } else {
+                for x in 0..rx0 {
+                    is_exterior_bg[row + x] = 1;
+                }
+                for x in rx1..w {
+                    is_exterior_bg[row + x] = 1;
+                }
             }
         }
-        if cx + 1 < w {
-            let nb = curr + 1;
-            if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
-                is_exterior_bg[nb] = 1;
-                queue.push(nb);
+    } else {
+        let is_near_white = |idx: usize| -> bool {
+            let o = idx * 4;
+            data[o] > 235 && data[o + 1] > 235 && data[o + 2] > 235
+        };
+
+        for x in 0..w {
+            let top = x;
+            let bot = (h - 1) * w + x;
+            if core_ink[top] == 0 && is_near_white(top) && is_exterior_bg[top] == 0 {
+                is_exterior_bg[top] = 1;
+                queue.push(top);
+            }
+            if core_ink[bot] == 0 && is_near_white(bot) && is_exterior_bg[bot] == 0 {
+                is_exterior_bg[bot] = 1;
+                queue.push(bot);
             }
         }
-        if cy > 0 {
-            let nb = curr - w;
-            if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
-                is_exterior_bg[nb] = 1;
-                queue.push(nb);
+        for y in 0..h {
+            let left = y * w;
+            let right = y * w + (w - 1);
+            if core_ink[left] == 0 && is_near_white(left) && is_exterior_bg[left] == 0 {
+                is_exterior_bg[left] = 1;
+                queue.push(left);
+            }
+            if core_ink[right] == 0 && is_near_white(right) && is_exterior_bg[right] == 0 {
+                is_exterior_bg[right] = 1;
+                queue.push(right);
             }
         }
-        if cy + 1 < h {
-            let nb = curr + w;
-            if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
-                is_exterior_bg[nb] = 1;
-                queue.push(nb);
+
+        while q_head < queue.len() {
+            let curr = queue[q_head];
+            q_head += 1;
+            let cx = curr % w;
+            let cy = curr / w;
+            if cx > 0 {
+                let nb = curr - 1;
+                if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
+                    is_exterior_bg[nb] = 1;
+                    queue.push(nb);
+                }
+            }
+            if cx + 1 < w {
+                let nb = curr + 1;
+                if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
+                    is_exterior_bg[nb] = 1;
+                    queue.push(nb);
+                }
+            }
+            if cy > 0 {
+                let nb = curr - w;
+                if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
+                    is_exterior_bg[nb] = 1;
+                    queue.push(nb);
+                }
+            }
+            if cy + 1 < h {
+                let nb = curr + w;
+                if is_exterior_bg[nb] == 0 && core_ink[nb] == 0 && is_near_white(nb) {
+                    is_exterior_bg[nb] = 1;
+                    queue.push(nb);
+                }
             }
         }
     }
@@ -511,7 +842,9 @@ fn main() {
         }
     }
 
-    const COLOR_JUMP_SQ: i32 = 38 * 38;
+    let color_jump_sq: i32 = if preprocess == "painterly" { 18 * 18 } else { 38 * 38 };
+    #[allow(non_snake_case)]
+    let COLOR_JUMP_SQ: i32 = color_jump_sq;
     for i in 0..n {
         if is_ink_or_halo[i] != 0 || is_exterior_bg[i] != 0 || seed_map[i] != 0 {
             continue;

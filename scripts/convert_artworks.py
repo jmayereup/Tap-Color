@@ -58,8 +58,8 @@ def _compute_framed_crop_box(w, h, get_sp):
     return sx, sy, sw, sh
 
 
-def _load_framed_pil_image(img_path, target_size, pad=0):
-    """Loads, trims, and frames an image onto a white RGB PIL canvas using C-level ops."""
+def _load_framed_pil_image_with_rect(img_path, target_size, pad=0, auto_trim=True):
+    """Loads, optionally trims, and frames an image onto a white RGB PIL canvas, returning (canvas, (x0, y0, x1, y1))."""
     raw_im = ImageOps.exif_transpose(Image.open(img_path))
     if raw_im.mode in ('RGBA', 'LA') or (raw_im.mode == 'P' and 'transparency' in raw_im.info):
         rgba = raw_im.convert('RGBA')
@@ -68,9 +68,12 @@ def _load_framed_pil_image(img_path, target_size, pad=0):
     else:
         im = raw_im.convert('RGB')
     w, h = im.size
-    sample = im.resize((200, 200), Image.Resampling.BOX)
-    spix = sample.load()
-    sx, sy, sw, sh = _compute_framed_crop_box(w, h, lambda x, y: spix[x, y])
+    if auto_trim:
+        sample = im.resize((200, 200), Image.Resampling.BOX)
+        spix = sample.load()
+        sx, sy, sw, sh = _compute_framed_crop_box(w, h, lambda x, y: spix[x, y])
+    else:
+        sx, sy, sw, sh = 0, 0, w, h
 
     scale = min(target_size / sw, target_size / sh)
     dw = max(1, int(round(sw * scale)))
@@ -83,6 +86,12 @@ def _load_framed_pil_image(img_path, target_size, pad=0):
     canvas_size = target_size + pad * 2
     canvas = Image.new('RGB', (canvas_size, canvas_size), (255, 255, 255))
     canvas.paste(resized, (pad + dx, pad + dy))
+    return canvas, (pad + dx, pad + dy, pad + dx + dw, pad + dy + dh)
+
+
+def _load_framed_pil_image(img_path, target_size, pad=0, auto_trim=True):
+    """Loads, trims, and frames an image onto a white RGB PIL canvas using C-level ops."""
+    canvas, _rect = _load_framed_pil_image_with_rect(img_path, target_size, pad=pad, auto_trim=auto_trim)
     return canvas
 
 
@@ -725,7 +734,21 @@ def save_rgba_to_jpeg(rgba_bytes, W, H, jpg_path, quality=90):
         pb.savev(jpg_path, 'jpeg', ['quality'], [str(quality)])
 
 
-def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
+VALID_INK_MODES = ("standard", "thick-ink", "colored-ink", "none")
+VALID_BG_MODES = ("white", "none")
+VALID_PREPROCESS_MODES = ("none", "painterly")
+
+
+def infer_ink_mode(key, tags=None):
+    """Infers the optimal ink-detection mode for a PBN artwork based on key/tags."""
+    if "quilt" in key.lower():
+        return "thick-ink"
+    if tags and any("quilt" in str(t).lower() for t in tags):
+        return "thick-ink"
+    return "standard"
+
+
+def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir, ink_mode="standard", bg_mode="white", preprocess="none"):
     import subprocess, tempfile
     json_path = os.path.join(output_dir, f"{output_id}.json")
     lines_png_path = os.path.join(output_dir, f"{output_id}_lines.png")
@@ -737,9 +760,12 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
     pad = 48
     world_w = 800
     inner_w = W - pad * 2
+    art_rect = (pad, pad, pad + inner_w, pad + inner_w)
     if HAS_PIL:
         # Place framed artwork inside 1600x1600 white canvas with 48px margin using C-level PIL ops
-        canvas_rgb = _load_framed_pil_image(img_path, inner_w, pad=pad)
+        canvas_rgb, art_rect = _load_framed_pil_image_with_rect(
+            img_path, inner_w, pad=pad, auto_trim=(bg_mode != "none")
+        )
         canvas_rgb.save(color_jpg_path, 'JPEG', quality=90, optimize=True)
         buf = canvas_rgb.convert('RGBA').tobytes()
     else:
@@ -777,9 +803,10 @@ def convert_to_paint_by_number(img_path, title, artist, output_id, output_dir):
     with tempfile.NamedTemporaryFile(suffix=".rgba", delete=False) as lf:
         lines_bin_path = lf.name
 
+    bg_mode_arg = f"none:{art_rect[0]},{art_rect[1]},{art_rect[2]},{art_rect[3]}" if bg_mode == "none" else "white"
     try:
         subprocess.run(
-            pbn_cmd + [raw_bin_path, str(W), output_id, title, artist, json_path, lines_bin_path, line_art_url, str(world_w), color_art_url],
+            pbn_cmd + [raw_bin_path, str(W), output_id, title, artist, json_path, lines_bin_path, line_art_url, str(world_w), color_art_url, ink_mode, bg_mode_arg, preprocess],
             check=True,
             cwd=base_dir,
         )
@@ -829,6 +856,9 @@ def _run_pbn_job(job):
         artist=job["artist"],
         output_id=job["art_id"],
         output_dir=job["output_dir"],
+        ink_mode=job.get("ink_mode", "standard"),
+        bg_mode=job.get("bg_mode", "white"),
+        preprocess=job.get("preprocess", "none"),
     )
     variant = {
         "id": job["art_id"],
@@ -1114,6 +1144,9 @@ def main():
     pbn_only = '--pbn-only' in sys.argv
     force = '--force' in sys.argv
     explicit_tags = []
+    explicit_ink_mode = None
+    explicit_bg_mode = None
+    explicit_preprocess = None
     requested_jobs = os.cpu_count() or 1
     args = []
     argv_rest = sys.argv[1:]
@@ -1126,6 +1159,39 @@ def main():
                 for t in a.split('=', 1)[1].split(',')
                 if t.strip()
             ]
+        elif a.startswith('--ink-mode='):
+            mode_val = a.split('=', 1)[1].strip()
+            if mode_val not in VALID_INK_MODES:
+                raise ValueError(f"Invalid --ink-mode={mode_val!r}; expected one of {VALID_INK_MODES}.")
+            explicit_ink_mode = mode_val
+        elif a == '--ink-mode' and idx_arg + 1 < len(argv_rest):
+            idx_arg += 1
+            mode_val = argv_rest[idx_arg].strip()
+            if mode_val not in VALID_INK_MODES:
+                raise ValueError(f"Invalid --ink-mode {mode_val!r}; expected one of {VALID_INK_MODES}.")
+            explicit_ink_mode = mode_val
+        elif a.startswith('--bg-mode='):
+            mode_val = a.split('=', 1)[1].strip()
+            if mode_val not in VALID_BG_MODES:
+                raise ValueError(f"Invalid --bg-mode={mode_val!r}; expected one of {VALID_BG_MODES}.")
+            explicit_bg_mode = mode_val
+        elif a == '--bg-mode' and idx_arg + 1 < len(argv_rest):
+            idx_arg += 1
+            mode_val = argv_rest[idx_arg].strip()
+            if mode_val not in VALID_BG_MODES:
+                raise ValueError(f"Invalid --bg-mode {mode_val!r}; expected one of {VALID_BG_MODES}.")
+            explicit_bg_mode = mode_val
+        elif a.startswith('--preprocess='):
+            mode_val = a.split('=', 1)[1].strip()
+            if mode_val not in VALID_PREPROCESS_MODES:
+                raise ValueError(f"Invalid --preprocess={mode_val!r}; expected one of {VALID_PREPROCESS_MODES}.")
+            explicit_preprocess = mode_val
+        elif a == '--preprocess' and idx_arg + 1 < len(argv_rest):
+            idx_arg += 1
+            mode_val = argv_rest[idx_arg].strip()
+            if mode_val not in VALID_PREPROCESS_MODES:
+                raise ValueError(f"Invalid --preprocess {mode_val!r}; expected one of {VALID_PREPROCESS_MODES}.")
+            explicit_preprocess = mode_val
         elif a.startswith('--jobs='):
             requested_jobs = max(1, int(a.split('=', 1)[1]))
         elif a in ('-j', '--jobs') and idx_arg + 1 < len(argv_rest):
@@ -1222,7 +1288,40 @@ def main():
 
         # 2. Paint-by-Number (ONLY for images in public/assets/paint_by_number/)
         pbn_variants = []
+        ink_mode = None
+        bg_mode = None
+        preprocess = None
         if item["pbn_path"]:
+            meta_override = METADATA_BY_KEY.get(key, {})
+            if explicit_bg_mode and (target_key is None or key == target_key):
+                bg_mode = explicit_bg_mode
+            elif meta_override.get("bgMode") in VALID_BG_MODES:
+                bg_mode = meta_override["bgMode"]
+            elif prev.get("bgMode") in VALID_BG_MODES:
+                bg_mode = prev["bgMode"]
+            else:
+                bg_mode = "white"
+
+            if explicit_preprocess and (target_key is None or key == target_key):
+                preprocess = explicit_preprocess
+            elif meta_override.get("preprocess") in VALID_PREPROCESS_MODES:
+                preprocess = meta_override["preprocess"]
+            elif prev.get("preprocess") in VALID_PREPROCESS_MODES:
+                preprocess = prev["preprocess"]
+            else:
+                preprocess = "none"
+
+            if explicit_ink_mode and (target_key is None or key == target_key):
+                ink_mode = explicit_ink_mode
+            elif meta_override.get("inkMode") in VALID_INK_MODES:
+                ink_mode = meta_override["inkMode"]
+            elif prev.get("inkMode") in VALID_INK_MODES:
+                ink_mode = prev["inkMode"]
+            elif preprocess == "painterly":
+                ink_mode = "none"
+            else:
+                ink_mode = infer_ink_mode(key, meta["tags"])
+
             art_id = f"{key}_pbn"
             p_outputs = [
                 os.path.join(output_dir, f"{art_id}.json"),
@@ -1239,7 +1338,10 @@ def main():
                     for v in prev["pbnVariants"]
                 ]
             else:
-                print(f"Queuing Paint-by-Number for '{meta['title']}' ({item['pbn_rel']})")
+                print(
+                    f"Queuing Paint-by-Number for '{meta['title']}' ({item['pbn_rel']}) "
+                    f"[ink_mode={ink_mode}, bg_mode={bg_mode}, preprocess={preprocess}]"
+                )
                 pending_jobs.append((
                     "pbn",
                     {
@@ -1249,6 +1351,9 @@ def main():
                         "artist": meta["artist"],
                         "art_id": art_id,
                         "output_dir": output_dir,
+                        "ink_mode": ink_mode,
+                        "bg_mode": bg_mode,
+                        "preprocess": preprocess,
                     },
                 ))
 
@@ -1264,6 +1369,12 @@ def main():
             "diamondVariants": diamond_variants,
             "pbnVariants": pbn_variants,
         }
+        if ink_mode is not None:
+            entry["inkMode"] = ink_mode
+        if bg_mode is not None and bg_mode != "white":
+            entry["bgMode"] = bg_mode
+        if preprocess is not None and preprocess != "none":
+            entry["preprocess"] = preprocess
         manifest_entries.append(entry)
         entries_by_key[key] = entry
 
